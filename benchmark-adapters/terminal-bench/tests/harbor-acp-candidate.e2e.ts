@@ -206,7 +206,7 @@ async function makeTrustedHttpsArtifact(archivePath: string, taskDir: string): P
     [
       'FROM ubuntu:24.04',
       'COPY dsh-self-evolving-local-ca.crt /usr/local/share/ca-certificates/dsh-self-evolving-local-ca.crt',
-      'RUN apt-get update && apt-get install -y bash ca-certificates && update-ca-certificates',
+      'RUN apt-get update && apt-get install -y bash ca-certificates curl python3 python3-pip python3-venv && update-ca-certificates && python3 -m venv /opt/harbor-acp-venv && /opt/harbor-acp-venv/bin/pip install --no-cache-dir agent-client-protocol==0.12.1',
       'WORKDIR /app',
       '',
     ].join('\n'),
