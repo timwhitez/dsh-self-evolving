@@ -17,7 +17,11 @@ import { Context } from '@deepseek-ai/cordis'
 import Group from '@deepseek-ai/cordis-plugin-group'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import { renderPrompt, type PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
+import {
+  renderContextSnapshot,
+  renderPrompt,
+  type PromptAssembly,
+} from '@deepseek-ai/dsh-system-prompt'
 import {
   compareCodepoint,
   DEFAULT_HOLDING_COST_POLICY,
@@ -117,6 +121,8 @@ export async function runRealCordisLoaderHoldingCostPreflight(
       assembler: runtime.systemPrompt,
       policy,
       renderPrompt: (assembly: PromptAssemblyLike) => renderPrompt(assembly as PromptAssembly),
+      renderContext: (assembly: PromptAssemblyLike) =>
+        renderContextSnapshot(assembly as PromptAssembly),
       ...(input.betweenAssemblies === undefined
         ? {}
         : { betweenAssemblies: input.betweenAssemblies }),

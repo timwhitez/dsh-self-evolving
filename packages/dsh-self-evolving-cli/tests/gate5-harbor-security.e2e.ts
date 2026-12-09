@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -107,7 +107,71 @@ function execResult(
   })
 }
 
+const VIRTUAL_INTERFACE_NAME =
+  /^(?:lo|docker\d*|br-|veth|virbr|cni|flannel|cali|tun|tap|wg|utun|awdl|llw|bridge)/i
+const IPV4_ADDRESS = /^\d{1,3}(?:\.\d{1,3}){3}$/
+
+function isUsableHostIpv4(address: string): boolean {
+  return (
+    IPV4_ADDRESS.test(address) &&
+    !address.startsWith('127.') &&
+    !address.startsWith('169.254.') &&
+    address !== '0.0.0.0'
+  )
+}
+
+function findInterfaceIpv4(
+  ifaces: ReturnType<typeof networkInterfaces>,
+  name: string,
+): string | null {
+  for (const entry of ifaces[name] ?? []) {
+    if (entry.family === 'IPv4' && !entry.internal && isUsableHostIpv4(entry.address)) {
+      return entry.address
+    }
+  }
+  return null
+}
+
+/**
+ * Resolve a host IPv4 reachable from Harbor's per-trial Docker Compose network
+ * during pre-agent ACP archive installation (before the Gate 5 `no-network`
+ * sidecar policy blocks all TCP egress during agent execution). Avoids
+ * `docker0` (`172.17.0.1`), which Docker Engine 28+ on Ubuntu 24.04 drops when
+ * packets ingress from a user-defined Compose bridge (`br-xxxx`).
+ */
 async function dockerGateway(): Promise<string> {
+  const ifaces = networkInterfaces()
+  if (process.platform === 'linux') {
+    const defaultRoute = await execResult('ip', ['-4', 'route', 'show', 'default']).catch(() => '')
+    for (const line of defaultRoute.split('\n')) {
+      const devMatch = /\bdev\s+(\S+)/.exec(line)
+      const dev = devMatch?.[1]
+      if (dev !== undefined && VIRTUAL_INTERFACE_NAME.test(dev)) continue
+      const srcMatch = /\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})/.exec(line)
+      if (srcMatch?.[1] !== undefined && isUsableHostIpv4(srcMatch[1])) {
+        return srcMatch[1]
+      }
+      if (dev !== undefined) {
+        const byDev = findInterfaceIpv4(ifaces, dev)
+        if (byDev !== null) return byDev
+      }
+    }
+  }
+
+  const primaryNic = /^(?:eth|ens|enp|eno|en\d)/i
+  const candidateNames = Object.keys(ifaces)
+    .filter((name) => !VIRTUAL_INTERFACE_NAME.test(name))
+    .sort((left, right) => {
+      const leftPrimary = primaryNic.test(left) ? 0 : 1
+      const rightPrimary = primaryNic.test(right) ? 0 : 1
+      if (leftPrimary !== rightPrimary) return leftPrimary - rightPrimary
+      return left < right ? -1 : left > right ? 1 : 0
+    })
+  for (const name of candidateNames) {
+    const addr = findInterfaceIpv4(ifaces, name)
+    if (addr !== null) return addr
+  }
+
   const gateway = (
     await execResult('/usr/bin/docker', [
       'network',
@@ -117,7 +181,7 @@ async function dockerGateway(): Promise<string> {
       '{{(index .IPAM.Config 0).Gateway}}',
     ])
   ).trim()
-  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(gateway)) {
+  if (!IPV4_ADDRESS.test(gateway)) {
     throw new Error(`unexpected Docker bridge gateway: ${gateway}`)
   }
   return gateway

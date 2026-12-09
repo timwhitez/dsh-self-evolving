@@ -204,13 +204,14 @@ try {
       slot,
     },
   }
-  const result =
+  const blindResult =
     request.blindCounterAttribution?.enabled === true
       ? await runV011TwoStepBlindProposalTurn(ctx, request.route, {
           ...turnBase,
           repeatedFailureTaskIds: request.blindCounterAttribution.repeatedFailureTaskIds,
         })
-      : await runV011ProposalTurn(ctx, request.route, turnBase)
+      : null
+  const result = blindResult ?? (await runV011ProposalTurn(ctx, request.route, turnBase))
   if (!result.toolState.finished) {
     throw new Error(
       `v0.1.1 proposal worker: model exited without finish_proposal (calls=${result.toolState.callCount}, trace=${JSON.stringify(result.transcript.toolTrace.slice(-4))})`,
@@ -241,6 +242,14 @@ try {
         transcript: result.transcript,
         toolCallCount: result.toolState.callCount,
         finishedTreeDigest: result.toolState.finishedTreeDigest,
+        ...(blindResult !== null
+          ? {
+              step1Transcript: blindResult.step1Transcript,
+              step1ToolCallCount: blindResult.step1ToolState.callCount,
+              competingHypotheses: blindResult.competingHypotheses,
+              lineageReconciliation: blindResult.lineageReconciliation,
+            }
+          : {}),
       },
       null,
       2,

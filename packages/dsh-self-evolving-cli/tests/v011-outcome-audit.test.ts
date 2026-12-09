@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { verifyMechanismOutcomes } from '../src/v011-audit.js'
+import { deriveV011BlindCounterAttribution } from '../src/v011-real-capabilities.js'
 import { deriveMechanismOutcome } from '@dsh-self-evolving/core'
 
 let root: string | undefined
@@ -104,5 +105,61 @@ describe('mechanism-outcome content validation (issue #85)', () => {
     await seedOutcome('generation-3', { ...valid, idempotencyKey: 'garbage' })
     const reasons = await verifyMechanismOutcomes(root!)
     expect(reasons.join('\n')).toMatch(/lacks a bound identity/)
+  })
+
+  it('derives blindCounterAttribution automatically when >=2 candidates fail an unsolved DEV_OBSERVED task', () => {
+    const singleFailure = deriveV011BlindCounterAttribution({
+      observations: [
+        {
+          candidateId: 'baseline',
+          taskId: 'task-elf',
+          attemptIndex: 0,
+          status: 'fail',
+          reward: 0,
+        },
+      ],
+    })
+    expect(singleFailure).toBeUndefined()
+
+    const repeatedFailure = deriveV011BlindCounterAttribution({
+      observations: [
+        {
+          candidateId: 'baseline',
+          taskId: 'task-elf',
+          attemptIndex: 0,
+          status: 'fail',
+          reward: 0,
+        },
+        {
+          candidateId: 'sha256:' + '1'.repeat(64),
+          taskId: 'task-elf',
+          attemptIndex: 0,
+          status: 'fail',
+          reward: 0,
+        },
+        {
+          candidateId: 'baseline',
+          taskId: 'task-solved',
+          attemptIndex: 0,
+          status: 'fail',
+          reward: 0,
+        },
+        {
+          candidateId: 'sha256:' + '1'.repeat(64),
+          taskId: 'task-solved',
+          attemptIndex: 0,
+          status: 'pass',
+          reward: 1,
+        },
+      ],
+      candidates: {
+        baseline: { canonicalParent: null },
+        ['sha256:' + '1'.repeat(64)]: { canonicalParent: 'baseline' },
+      },
+    })
+    expect(repeatedFailure).toEqual({
+      enabled: true,
+      repeatedFailureTaskIds: ['task-elf'],
+    })
   })
 })

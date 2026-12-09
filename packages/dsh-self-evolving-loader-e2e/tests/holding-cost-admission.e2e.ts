@@ -395,4 +395,201 @@ describe('One-shot real Cordis Loader prefix-stability and holding-cost (h_c) ga
       })
     },
   )
+
+  it(
+    'rejects a real Cordis Loader candidate whose static ctx.systemPrompt.context(...) exceeds the 8,192B h_c ceiling',
+    LOADER_TIMEOUT,
+    async () => {
+      const bloatedContextCandidateSource = [
+        "import Schema from '@deepseek-ai/schemastery'",
+        "export const name = 'self-evolving-candidate'",
+        "export const inject = ['systemPrompt']",
+        'export const Config = Schema.object({',
+        '  candidateId: Schema.string().required(),',
+        "  mode: Schema.union(['solve', 'propose']).required(),",
+        '})',
+        'export function apply(ctx) {',
+        '  ctx.systemPrompt.context({',
+        "    name: 'candidate:bloated-runtime-context',",
+        '    order: 50,',
+        "    text: 'C'.repeat(9500),",
+        '  })',
+        '}',
+        '',
+      ].join('\n')
+
+      const { fixtureRoot, journal, policy } = await prepareLoaderFixture({
+        customCandidate: {
+          packageName: '@dsh-self-evolving/candidate-bloated-context',
+          moduleSource: bloatedContextCandidateSource,
+        },
+      })
+      let harborLaunches = 0
+
+      const outcome = await gateHarborEvaluationOnLoaderPreflight({
+        journal,
+        candidateId: 'candidate-bloated-context',
+        mode: 'solve',
+        async preflight() {
+          const preflight = await runRealCordisLoaderHoldingCostPreflight({
+            fixtureRoot,
+            candidatePackage: '@dsh-self-evolving/candidate-bloated-context',
+            candidateId: 'candidate-bloated-context',
+            mode: 'solve',
+            policy,
+          })
+          expect(preflight.leakedHandles).toEqual([])
+          return preflight.gate
+        },
+        async launchHarborEvaluation() {
+          harborLaunches += 1
+          return { jobId: 'must-never-launch' }
+        },
+      })
+
+      expect(outcome.admitted).toBe(false)
+      expect(outcome.harborLaunched).toBe(false)
+      expect(harborLaunches).toBe(0)
+      if (outcome.admitted) throw new Error('expected holding-cost rejection')
+      expect(outcome.receipt.classification).toBe('LOADER_HOLDING_COST_REJECT')
+      expect(outcome.receipt.measurement.addedContextBytes).toBeGreaterThan(9500)
+      expect(outcome.receipt.measurement.holdingCostBytes).toBeGreaterThan(
+        policy.maxHoldingCostBytes,
+      )
+    },
+  )
+
+  it(
+    'rejects a real Cordis Loader candidate whose ctx.systemPrompt.context(...) mutates Date.now() per turn',
+    LOADER_TIMEOUT,
+    async () => {
+      const dynamicContextCandidateSource = [
+        "import Schema from '@deepseek-ai/schemastery'",
+        'let contextSeq = 0',
+        "export const name = 'self-evolving-candidate'",
+        "export const inject = ['systemPrompt']",
+        'export const Config = Schema.object({',
+        '  candidateId: Schema.string().required(),',
+        "  mode: Schema.union(['solve', 'propose']).required(),",
+        '})',
+        'export function apply(ctx) {',
+        '  ctx.systemPrompt.context({',
+        "    name: 'candidate:dynamic-clock-context',",
+        '    order: 50,',
+        '    text: () => {',
+        '      contextSeq += 1',
+        "      return 'clock=' + String(Date.now()) + ':' + String(contextSeq)",
+        '    },',
+        '  })',
+        '}',
+        '',
+      ].join('\n')
+
+      const { fixtureRoot, journal, policy } = await prepareLoaderFixture({
+        customCandidate: {
+          packageName: '@dsh-self-evolving/candidate-dynamic-context',
+          moduleSource: dynamicContextCandidateSource,
+        },
+      })
+      let harborLaunches = 0
+
+      const outcome = await gateHarborEvaluationOnLoaderPreflight({
+        journal,
+        candidateId: 'candidate-dynamic-context',
+        mode: 'solve',
+        async preflight() {
+          const preflight = await runRealCordisLoaderHoldingCostPreflight({
+            fixtureRoot,
+            candidatePackage: '@dsh-self-evolving/candidate-dynamic-context',
+            candidateId: 'candidate-dynamic-context',
+            mode: 'solve',
+            policy,
+          })
+          expect(preflight.leakedHandles).toEqual([])
+          return preflight.gate
+        },
+        async launchHarborEvaluation() {
+          harborLaunches += 1
+          return { jobId: 'must-never-launch' }
+        },
+      })
+
+      expect(outcome.admitted).toBe(false)
+      expect(outcome.harborLaunched).toBe(false)
+      expect(harborLaunches).toBe(0)
+      if (outcome.admitted) throw new Error('expected prefix instability rejection')
+      expect(outcome.receipt.classification).toBe('LOADER_PREFIX_INSTABILITY_REJECT')
+      expect(outcome.receipt.measurement.contextStable).toBe(false)
+      expect(outcome.receipt.measurement.firstDiffByteOffset).not.toBeNull()
+    },
+  )
+
+  it(
+    'rejects a real Cordis Loader candidate that flips inline tool schema property insertion order across turns',
+    LOADER_TIMEOUT,
+    async () => {
+      const keyFlipCandidateSource = [
+        "import Schema from '@deepseek-ai/schemastery'",
+        'let turn = 0',
+        "export const name = 'self-evolving-candidate'",
+        "export const inject = ['systemPrompt']",
+        'export const Config = Schema.object({',
+        '  candidateId: Schema.string().required(),',
+        "  mode: Schema.union(['solve', 'propose']).required(),",
+        '})',
+        'export function apply(ctx) {',
+        '  ctx.systemPrompt.tools(() => {',
+        '    turn += 1',
+        '    const properties =',
+        '      turn % 2 === 1',
+        "        ? { alpha: { type: 'string' }, beta: { type: 'number' } }",
+        "        : { beta: { type: 'number' }, alpha: { type: 'string' } }",
+        '    return {',
+        '      schemas: [',
+        '        {',
+        "          name: 'wire_order_probe',",
+        "          description: 'Stable description with flipping property order',",
+        "          parameters: { type: 'object', properties },",
+        '        },',
+        '      ],',
+        '    }',
+        '  })',
+        '}',
+        '',
+      ].join('\n')
+
+      const { fixtureRoot, journal, policy } = await prepareLoaderFixture({
+        customCandidate: {
+          packageName: '@dsh-self-evolving/candidate-wire-key-flip',
+          moduleSource: keyFlipCandidateSource,
+        },
+      })
+
+      const outcome = await gateHarborEvaluationOnLoaderPreflight({
+        journal,
+        candidateId: 'candidate-wire-key-flip',
+        mode: 'solve',
+        async preflight() {
+          const preflight = await runRealCordisLoaderHoldingCostPreflight({
+            fixtureRoot,
+            candidatePackage: '@dsh-self-evolving/candidate-wire-key-flip',
+            candidateId: 'candidate-wire-key-flip',
+            mode: 'solve',
+            policy,
+          })
+          expect(preflight.leakedHandles).toEqual([])
+          return preflight.gate
+        },
+        async launchHarborEvaluation() {
+          throw new Error('must-never-launch')
+        },
+      })
+
+      expect(outcome.admitted).toBe(false)
+      if (outcome.admitted) throw new Error('expected wire key-order instability rejection')
+      expect(outcome.receipt.classification).toBe('LOADER_PREFIX_INSTABILITY_REJECT')
+      expect(outcome.receipt.measurement.toolSchemasStable).toBe(false)
+      expect(outcome.receipt.measurement.firstDiffByteOffset).not.toBeNull()
+    },
+  )
 })

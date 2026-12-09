@@ -247,4 +247,45 @@ describe('suite-wide holding-cost tax & Ratio-of-Totals accounting (issue #253)'
       breakEvenTriggerRate: null,
     })
   })
+
+  it('preserves recorded requestCount per trial when mixed with invalid requestCount: null trials', () => {
+    const mixed = computeCandidateHoldingCostAccounting({
+      profile: { candidateId: 'cand-mixed', holdingCostBytes: 400, holdingCostTokens: 100 },
+      alphaC: 0.1,
+      trials: [
+        {
+          candidateId: 'cand-mixed',
+          taskId: 'task-recorded',
+          attemptIndex: 0,
+          status: 'pass',
+          reward: 1,
+          consumedCostUsd: 0.05,
+          consumedTokens: 6_000,
+          requestCount: 30,
+          invocationCount: 5,
+        },
+        {
+          candidateId: 'cand-mixed',
+          taskId: 'task-invalid-null-requests',
+          attemptIndex: 0,
+          status: 'invalid',
+          reward: null,
+          consumedCostUsd: 0.01,
+          consumedTokens: 500,
+          requestCount: null,
+          invocationCount: 0,
+        },
+      ],
+    })
+
+    expect(mixed.requestCountBasis).toBe('trial-floor')
+    // Per-trial floor: max(30, 5, 1) + max(0, 1) = 31 (never collapses to trialCount = 2)
+    expect(mixed.totalRequests).toBe(31)
+    expect(mixed.observedTriggerCount).toBe(5)
+    expect(mixed.observedTriggerRate).toBeCloseTo(5 / 31, 8)
+    expect(mixed.observedTriggerRate!).toBeLessThanOrEqual(1)
+    // alpha_c (0.1) * h_c (100) * N_P (31) = 310 tokens
+    expect(mixed.holdingCostTaxTokens).toBeCloseTo(310, 8)
+    expect(mixed.holdingCostTaxBytes).toBeCloseTo(1240, 8)
+  })
 })

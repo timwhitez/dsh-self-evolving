@@ -40,7 +40,9 @@ import {
 import {
   TrustedResponsesAdapter,
   createProposalGatewayLlmHandler,
+  detectRepeatedDevFailures,
   startProposalGateway,
+  type LineageAttemptRecord,
   type ProposalGatewayRoute,
 } from '@dsh-self-evolving/proposer'
 import { claimStagingDir, clearBuildIntent, publishClaimedStagingDir } from './build-claim.js'
@@ -904,6 +906,11 @@ async function realV011Proposal(
     if (route.baseUrl !== lockedRoute.endpoint) {
       throw new Error('v0.1.1 proposer: trusted route differs from frozen config')
     }
+    const controllerStatus = await readControllerStatus(config as never)
+    const blindCounterAttribution = deriveV011BlindCounterAttribution({
+      observations: controllerStatus.state.observations,
+      candidates: controllerStatus.state.candidates,
+    })
     await writeFile(
       join(contractsInput, 'request.json'),
       JSON.stringify({
@@ -921,6 +928,7 @@ async function realV011Proposal(
         ancestorClusters:
           input.parent.targetClusterSlug === undefined ? [] : [input.parent.targetClusterSlug],
         ...(requiredParentEvidence === undefined ? {} : { requiredParentEvidence }),
+        ...(blindCounterAttribution === undefined ? {} : { blindCounterAttribution }),
       }) + '\n',
       { mode: 0o600 },
     )
@@ -1300,6 +1308,37 @@ async function observedTaskIds(config: V011DemoConfig): Promise<string[]> {
       difficulty: 'easy' | 'medium' | 'hard'
     }>,
   )
+}
+
+export function deriveV011BlindCounterAttribution(input: {
+  observations: ReadonlyArray<{
+    candidateId: string
+    taskId: string
+    attemptIndex: number
+    status: 'pass' | 'fail' | 'invalid'
+    reward: number | null
+  }>
+  candidates?: Readonly<Record<string, { canonicalParent: string | null }>>
+  minFailures?: number
+}): { enabled: true; repeatedFailureTaskIds: string[] } | undefined {
+  const lineageRecords: LineageAttemptRecord[] = input.observations.map((obs) => ({
+    candidateId: obs.candidateId,
+    parentCandidateId: input.candidates?.[obs.candidateId]?.canonicalParent ?? null,
+    taskId: obs.taskId,
+    attemptIndex: obs.attemptIndex,
+    status: obs.status,
+    reward: obs.reward,
+    label: 'DEV_OBSERVED',
+  }))
+  const repeated = detectRepeatedDevFailures(
+    lineageRecords,
+    input.minFailures === undefined ? undefined : { minFailures: input.minFailures },
+  )
+  if (repeated.length === 0) return undefined
+  return {
+    enabled: true,
+    repeatedFailureTaskIds: repeated.map((summary) => summary.taskId),
+  }
 }
 
 export async function createV011RealCapabilities(

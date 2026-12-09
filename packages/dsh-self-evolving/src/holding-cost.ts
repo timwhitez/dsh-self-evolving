@@ -369,7 +369,17 @@ export function computeCandidateHoldingCostAccounting(input: {
       totalRequests = sortedTrials.reduce((acc, trial) => acc + (trial.requestCount as number), 0)
       requestCountBasis = 'recorded'
     } else {
-      totalRequests = trialCount
+      totalRequests = sortedTrials.reduce((acc, trial) => {
+        const recordedInvocations = isNonNegativeSafeInt(trial.invocationCount)
+          ? trial.invocationCount
+          : trial.triggered === true
+            ? 1
+            : 0
+        if (isNonNegativeSafeInt(trial.requestCount)) {
+          return acc + Math.max(trial.requestCount, recordedInvocations, 1)
+        }
+        return acc + Math.max(recordedInvocations, 1)
+      }, 0)
       requestCountBasis = 'trial-floor'
     }
   }

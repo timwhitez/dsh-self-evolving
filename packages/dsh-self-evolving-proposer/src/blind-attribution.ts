@@ -30,18 +30,34 @@ import {
 } from './runner.js'
 import type { V011ToolRoots } from './v011-tools.js'
 
-/** Exported artifact media types that carry subjective candidate self-attribution. */
+/** Exported artifact media types that carry subjective candidate self-attribution or lineage narratives. */
 export const SUBJECTIVE_ATTRIBUTION_MEDIA_TYPES: ReadonlySet<string> = new Set([
   'application/vnd.dsh-self-evolving.analysis+json',
   'application/vnd.dsh-self-evolving.proposal+json',
   'application/vnd.dsh-self-evolving.candidate-intent+json',
+  'application/vnd.dsh-self-evolving.mechanism-outcome+json',
+  'application/vnd.dsh-self-evolving.rejection+json',
+  'application/vnd.dsh-self-evolving.materialization-receipt+json',
+  'application/vnd.dsh-self-evolving.candidate-source+tar',
 ])
 
-/** JSON keys representing subjective candidate hypotheses or attribution prose. */
+/** JSON keys representing subjective candidate hypotheses, cluster lineage, or attribution prose. */
 export const SUBJECTIVE_ATTRIBUTION_KEYS: ReadonlySet<string> = new Set([
+  'priorHypothesis',
+  'priorHypotheses',
   'hypothesis',
+  'hypotheses',
+  'competingHypotheses',
   'falsifiableHypothesis',
+  'selectedCluster',
+  'targetClusterSlug',
+  'clusterSlug',
+  'ancestorClusters',
+  'targetFailureModes',
+  'failureCluster',
+  'failureClusters',
   'selfJustification',
+  'justification',
   'selfExplanation',
   'candidateExplanation',
   'attribution',
@@ -51,17 +67,31 @@ export const SUBJECTIVE_ATTRIBUTION_KEYS: ReadonlySet<string> = new Set([
   'subjectiveSummary',
   'rootCauseNarrative',
   'rootCauseSummary',
+  'rootCauseHypothesis',
+  'diagnosis',
+  'diagnosticSummary',
+  'diagnosticNarrative',
+  'rejectionReason',
   'expectedBehaviorChange',
   'mechanismAssertions',
   'preservationAssertions',
   'preservationRequirements',
   'regressionRisks',
   'ancestorReconciliations',
-  'failureClusters',
+  'ancestorReconciliation',
+  'requiredParentEvidence',
   'rationale',
   'motivation',
   'selfReport',
 ])
+
+export function normalizeAttributionKey(key: string): string {
+  return key.toLowerCase().replace(/[_-\s]/g, '')
+}
+
+const NORMALIZED_SUBJECTIVE_ATTRIBUTION_KEYS: ReadonlySet<string> = new Set(
+  [...SUBJECTIVE_ATTRIBUTION_KEYS].map(normalizeAttributionKey),
+)
 
 const ALLOWED_PROPOSER_LABELS: ReadonlySet<string> = new Set(['DEV_OBSERVED', 'PUBLIC_SPEC'])
 
@@ -220,7 +250,7 @@ export function sanitizeBlindEvidenceValue(value: unknown): {
   const output: Record<string, unknown> = {}
   let strippedCount = 0
   for (const key of Object.keys(record).sort(compareCodepoint)) {
-    if (SUBJECTIVE_ATTRIBUTION_KEYS.has(key)) {
+    if (NORMALIZED_SUBJECTIVE_ATTRIBUTION_KEYS.has(normalizeAttributionKey(key))) {
       strippedCount += 1
       continue
     }
@@ -232,13 +262,30 @@ export function sanitizeBlindEvidenceValue(value: unknown): {
 }
 
 const SUBJECTIVE_LINE_PREFIX =
-  /^\s*(?:[-*]\s*)?(?:prior[_\s-]*hypothesis|hypothesis|falsifiable[_\s-]*hypothesis|self[_\s-]*justification|self[_\s-]*explanation|candidate[_\s-]*explanation|attribution(?:[_\s-]*(?:summary|narrative))?|subjective[_\s-]*(?:summary|attribution)|expected[_\s-]*behavior[_\s-]*change|root[_\s-]*cause[_\s-]*(?:summary|narrative))\s*:/i
+  /^\s*(?:[-*]\s*)?(?:prior[_\s-]*hypothes(?:is|es)|competing[_\s-]*hypothes(?:is|es)|hypothes(?:is|es)|falsifiable[_\s-]*hypothesis|selected[_\s-]*cluster|target[_\s-]*cluster[_\s-]*slug|cluster[_\s-]*slug|ancestor[_\s-]*clusters?|target[_\s-]*failure[_\s-]*modes?|failure[_\s-]*clusters?|self[_\s-]*justification|justification|self[_\s-]*explanation|candidate[_\s-]*explanation|diagnosis|diagnostic[_\s-]*(?:summary|narrative)|rejection[_\s-]*reason|attribution(?:[_\s-]*(?:summary|narrative))?|subjective[_\s-]*(?:summary|attribution)|expected[_\s-]*behavior[_\s-]*change|root[_\s-]*cause[_\s-]*(?:summary|narrative|hypothesis)|rationale|motivation|self[_\s-]*report)\s*:/i
 
 const SUBJECTIVE_HEADING =
-  /^\s*#{1,6}\s*(?:prior\s+candidate|prior\s+hypothes|attribution|self[-\s]*justification|candidate\s+narrative)/i
+  /^\s*#{1,6}\s*(?:prior\s+candidate|prior\s+hypothes|competing\s+hypothes|attribution|self[-\s]*justification|justification|diagnosis|root[-\s]*cause\s+narrative|ancestor\s+cluster|candidate\s+narrative)/i
+
+function leadingIndentWidth(line: string): number {
+  let width = 0
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index]
+    if (ch === ' ') width += 1
+    else if (ch === '\t') width += 2
+    else break
+  }
+  return width
+}
+
+function countFenceDelimiters(line: string): number {
+  const matches = line.match(/```/g)
+  return matches === null ? 0 : matches.length
+}
 
 /**
- * Strip subjective prose lines/headings or JSON/JSONL fields from raw text.
+ * Strip subjective prose lines/headings (including indented multiline
+ * continuation blocks and fenced blocks) or JSON/JSONL fields from raw text.
  */
 export function sanitizeBlindEvidenceText(
   rawText: string,
@@ -282,10 +329,53 @@ export function sanitizeBlindEvidenceText(
     }
   }
 
+  const rawLines = rawText.split('\n')
   const outLines: string[] = []
   let strippedCount = 0
   let inSubjectiveSection = false
-  for (const line of rawText.split('\n')) {
+  let subjectiveBlockBaseIndent: number | null = null
+  let inSubjectiveFence = false
+
+  const nextNonEmptyIndent = (fromIndex: number): number | null => {
+    for (let cursor = fromIndex; cursor < rawLines.length; cursor += 1) {
+      const candidate = rawLines[cursor]!
+      if (candidate.trim().length > 0) return leadingIndentWidth(candidate)
+    }
+    return null
+  }
+
+  for (let index = 0; index < rawLines.length; index += 1) {
+    const line = rawLines[index]!
+
+    if (inSubjectiveFence) {
+      strippedCount += 1
+      if (countFenceDelimiters(line) % 2 === 1) {
+        inSubjectiveFence = false
+      }
+      continue
+    }
+
+    if (subjectiveBlockBaseIndent !== null) {
+      if (line.trim().length === 0) {
+        const upcomingIndent = nextNonEmptyIndent(index + 1)
+        if (upcomingIndent !== null && upcomingIndent > subjectiveBlockBaseIndent) {
+          strippedCount += 1
+          continue
+        }
+        subjectiveBlockBaseIndent = null
+      } else {
+        const indent = leadingIndentWidth(line)
+        if (!/^\s*#{1,6}\s+/.test(line) && indent > subjectiveBlockBaseIndent) {
+          strippedCount += 1
+          if (countFenceDelimiters(line) % 2 === 1) {
+            inSubjectiveFence = true
+          }
+          continue
+        }
+        subjectiveBlockBaseIndent = null
+      }
+    }
+
     if (/^\s*#{1,6}\s+/.test(line)) {
       if (SUBJECTIVE_HEADING.test(line)) {
         inSubjectiveSection = true
@@ -294,10 +384,21 @@ export function sanitizeBlindEvidenceText(
       }
       inSubjectiveSection = false
     }
-    if (inSubjectiveSection || SUBJECTIVE_LINE_PREFIX.test(line)) {
+
+    if (inSubjectiveSection) {
       strippedCount += 1
       continue
     }
+
+    if (SUBJECTIVE_LINE_PREFIX.test(line)) {
+      strippedCount += 1
+      subjectiveBlockBaseIndent = leadingIndentWidth(line)
+      if (countFenceDelimiters(line) % 2 === 1) {
+        inSubjectiveFence = true
+      }
+      continue
+    }
+
     outLines.push(line)
   }
   return { sanitizedText: outLines.join('\n'), strippedCount }
@@ -433,6 +534,67 @@ function extractFirstJsonEnvelope(rawText: string): string | null {
   return null
 }
 
+const STRICT_SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/
+
+const STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'that',
+  'with',
+  'this',
+  'from',
+  'when',
+  'while',
+  'into',
+  'only',
+  'before',
+  'after',
+  'during',
+  'tool',
+  'task',
+  'candidate',
+  'failure',
+  'fails',
+  'failed',
+  'fail',
+  'error',
+])
+
+function collapseTrailingDoubleConsonant(stem: string): string {
+  if (stem.length >= 4) {
+    const last = stem[stem.length - 1]!
+    const prev = stem[stem.length - 2]!
+    if (last === prev && !/[aeioulsz]/.test(last)) {
+      return stem.slice(0, -1)
+    }
+  }
+  return stem
+}
+
+export function stemMechanismToken(word: string): string {
+  if (word.length <= 3) return word
+  if (word.endsWith('ies') && word.length > 4) {
+    return `${word.slice(0, -3)}y`
+  }
+  if (word.endsWith('ied') && word.length > 4) {
+    return `${word.slice(0, -3)}y`
+  }
+  if (word.endsWith('ing') && word.length > 5) {
+    return collapseTrailingDoubleConsonant(word.slice(0, -3))
+  }
+  if (word.endsWith('ed') && word.length > 4 && !word.endsWith('eed')) {
+    return collapseTrailingDoubleConsonant(word.slice(0, -2))
+  }
+  if (word.endsWith('es') && word.length > 4 && /(?:ches|shes|xes|zes|ses)$/.test(word)) {
+    return word.slice(0, -2)
+  }
+  if (word.endsWith('s') && !word.endsWith('ss') && !word.endsWith('us') && word.length > 3) {
+    return word.slice(0, -1)
+  }
+  return word
+}
+
 function normalizeMechanismSignature(text: string): string {
   return text
     .toLowerCase()
@@ -440,8 +602,43 @@ function normalizeMechanismSignature(text: string): string {
     .trim()
 }
 
+function normalizeStemmedMechanismSignature(text: string): string {
+  const words = normalizeMechanismSignature(text)
+    .split(/\s+/)
+    .filter((word) => word.length > 0 && !STOP_WORDS.has(word))
+    .map(stemMechanismToken)
+    .filter((word) => !STOP_WORDS.has(word))
+  return words.join(' ')
+}
+
+function contentTokens(text: string): Set<string> {
+  const words = normalizeMechanismSignature(text)
+    .split(/\s+/)
+    .filter((word) => word.length >= 4 && !STOP_WORDS.has(word))
+    .map(stemMechanismToken)
+    .filter((word) => word.length >= 3 && !STOP_WORDS.has(word))
+  return new Set(words)
+}
+
+function jaccardSimilarity(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
+  if (left.size === 0 || right.size === 0) return 0
+  let intersection = 0
+  for (const token of left) {
+    if (right.has(token)) intersection += 1
+  }
+  const union = left.size + right.size - intersection
+  return union === 0 ? 0 : intersection / union
+}
+
+export interface ParseBlindCompetingHypothesesOptions {
+  blindView?: Pick<BlindFailureView, 'retainedArtifacts'>
+  allowedEvidenceDigests?: ReadonlySet<string> | readonly string[]
+  maxMechanismSimilarity?: number
+}
+
 export function parseBlindCompetingHypotheses(
   assistantText: string,
+  options?: ParseBlindCompetingHypothesesOptions,
 ): CompetingRootCauseHypothesis[] {
   const envelope = extractFirstJsonEnvelope(assistantText)
   if (envelope === null) {
@@ -462,8 +659,28 @@ export function parseBlindCompetingHypotheses(
     throw new Error('blind attribution step 1: at least 2 competing hypotheses are required')
   }
 
+  let allowedDigests: Set<string> | null = null
+  if (options?.blindView !== undefined && options.blindView.retainedArtifacts.length > 0) {
+    allowedDigests = new Set(
+      options.blindView.retainedArtifacts.map((artifact) => normalizeDigest(artifact.digest)),
+    )
+  }
+  if (options?.allowedEvidenceDigests !== undefined) {
+    const provided = [...options.allowedEvidenceDigests].map((digest) => normalizeDigest(digest))
+    if (provided.length > 0) {
+      if (allowedDigests === null) {
+        allowedDigests = new Set(provided)
+      } else {
+        const providedSet = new Set<string>(provided)
+        allowedDigests = new Set([...allowedDigests].filter((digest) => providedSet.has(digest)))
+      }
+    }
+  }
+
+  const maxMechanismSimilarity = options?.maxMechanismSimilarity ?? 0.6
   const hypotheses: CompetingRootCauseHypothesis[] = []
   const seenSignatures = new Set<string>()
+  const seenTokenSets: Array<Set<string>> = []
   const seenIds = new Set<string>()
 
   for (const item of rawList) {
@@ -491,24 +708,49 @@ export function parseBlindCompetingHypotheses(
         'blind attribution step 1: each hypothesis requires hypothesisId, mechanism (>=12 chars), evidenceDigests, and falsifyingSignal',
       )
     }
+
+    const trimmedDigests = (rawDigests as string[]).map((d) => d.trim())
+    for (const digest of trimmedDigests) {
+      if (!STRICT_SHA256_DIGEST.test(digest)) {
+        throw new Error(
+          `blind attribution step 1: cited evidenceDigest must match sha256:<64-hex> (${digest})`,
+        )
+      }
+      if (allowedDigests !== null && !allowedDigests.has(digest)) {
+        throw new Error(
+          `blind attribution step 1: cited evidenceDigest ${digest} is not present in retained blind evidence`,
+        )
+      }
+    }
+
     if (seenIds.has(hypothesisId)) {
       throw new Error(`blind attribution step 1: duplicate hypothesisId ${hypothesisId}`)
     }
     const signature = normalizeMechanismSignature(mechanism)
-    if (signature.length === 0 || seenSignatures.has(signature)) {
+    const stemmedSignature = normalizeStemmedMechanismSignature(mechanism)
+    const tokens = contentTokens(mechanism)
+    const nearDuplicate = seenTokenSets.some(
+      (priorTokens) => jaccardSimilarity(tokens, priorTokens) >= maxMechanismSimilarity,
+    )
+    if (
+      signature.length === 0 ||
+      seenSignatures.has(signature) ||
+      (stemmedSignature.length > 0 && seenSignatures.has(stemmedSignature)) ||
+      nearDuplicate
+    ) {
       throw new Error(
-        'blind attribution step 1: competing hypotheses must have distinct mechanisms',
+        'blind attribution step 1: competing hypotheses must have distinct non-overlapping mechanisms',
       )
     }
     seenIds.add(hypothesisId)
     seenSignatures.add(signature)
+    if (stemmedSignature.length > 0) seenSignatures.add(stemmedSignature)
+    seenTokenSets.push(tokens)
     hypotheses.push({
       hypothesisId,
       ...(taskId === undefined ? {} : { taskId }),
       mechanism,
-      evidenceDigests: [...new Set((rawDigests as string[]).map((d) => d.trim()))].sort(
-        compareCodepoint,
-      ),
+      evidenceDigests: [...new Set(trimmedDigests)].sort(compareCodepoint),
       falsifyingSignal,
     })
   }
@@ -516,50 +758,11 @@ export function parseBlindCompetingHypotheses(
   return hypotheses
 }
 
-const STOP_WORDS = new Set([
-  'the',
-  'and',
-  'for',
-  'that',
-  'with',
-  'this',
-  'from',
-  'when',
-  'into',
-  'only',
-  'before',
-  'after',
-  'during',
-  'tool',
-  'task',
-  'candidate',
-  'failure',
-  'fails',
-  'failed',
-  'error',
-])
-
-function contentTokens(text: string): Set<string> {
-  const words = normalizeMechanismSignature(text)
-    .split(/\s+/)
-    .filter((word) => word.length >= 4 && !STOP_WORDS.has(word))
-  return new Set(words)
-}
-
-function jaccardSimilarity(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
-  if (left.size === 0 || right.size === 0) return 0
-  let intersection = 0
-  for (const token of left) {
-    if (right.has(token)) intersection += 1
-  }
-  const union = left.size + right.size - intersection
-  return union === 0 ? 0 : intersection / union
-}
-
 /**
  * Reconcile Step 1 blind hypotheses against the lineage log of prior failed
- * attempts, flagging overlapping failed hypotheses so Step 2 selects a
- * non-overlapping orthogonal mechanism.
+ * attempts, deterministically ordering ORTHOGONAL_CANDIDATE entries ahead of
+ * OVERLAPS_FAILED_LINEAGE entries and failing closed when no orthogonal
+ * hypothesis survives under non-empty failed lineage.
  */
 export function reconcileBlindHypothesesWithLineage(input: {
   competingHypotheses: readonly CompetingRootCauseHypothesis[]
@@ -574,18 +777,23 @@ export function reconcileBlindHypothesesWithLineage(input: {
         (typeof attempt.clusterSlug === 'string' && attempt.clusterSlug.trim().length > 0)),
   )
 
-  const entries: ReconciledHypothesisEntry[] = []
-  const orthogonalHypotheses: CompetingRootCauseHypothesis[] = []
+  const rawEntries: Array<{
+    entry: ReconciledHypothesisEntry
+    hypothesis: CompetingRootCauseHypothesis
+  }> = []
 
   for (const hypothesis of input.competingHypotheses) {
     const hypTokens = contentTokens(hypothesis.mechanism)
+    const hypStemmedSig = normalizeStemmedMechanismSignature(hypothesis.mechanism)
     const overlapping = new Set<string>()
     for (const prior of failedLineage) {
       const priorText = [prior.priorHypothesis ?? '', prior.clusterSlug ?? ''].join(' ')
       const priorTokens = contentTokens(priorText)
+      const priorStemmedSig = normalizeStemmedMechanismSignature(prior.priorHypothesis ?? '')
       if (
         normalizeMechanismSignature(hypothesis.mechanism) ===
           normalizeMechanismSignature(prior.priorHypothesis ?? '') ||
+        (hypStemmedSig.length > 0 && hypStemmedSig === priorStemmedSig) ||
         jaccardSimilarity(hypTokens, priorTokens) >= threshold
       ) {
         overlapping.add(prior.candidateId)
@@ -594,15 +802,33 @@ export function reconcileBlindHypothesesWithLineage(input: {
     const overlappingCandidateIds = [...overlapping].sort(compareCodepoint)
     const classification =
       overlappingCandidateIds.length > 0 ? 'OVERLAPS_FAILED_LINEAGE' : 'ORTHOGONAL_CANDIDATE'
-    entries.push({
-      hypothesisId: hypothesis.hypothesisId,
-      mechanism: hypothesis.mechanism,
-      classification,
-      overlappingCandidateIds,
+    rawEntries.push({
+      entry: {
+        hypothesisId: hypothesis.hypothesisId,
+        mechanism: hypothesis.mechanism,
+        classification,
+        overlappingCandidateIds,
+      },
+      hypothesis,
     })
-    if (classification === 'ORTHOGONAL_CANDIDATE') {
-      orthogonalHypotheses.push(hypothesis)
-    }
+  }
+
+  rawEntries.sort((left, right) => {
+    const leftRank = left.entry.classification === 'ORTHOGONAL_CANDIDATE' ? 0 : 1
+    const rightRank = right.entry.classification === 'ORTHOGONAL_CANDIDATE' ? 0 : 1
+    if (leftRank !== rightRank) return leftRank - rightRank
+    return compareCodepoint(left.entry.hypothesisId, right.entry.hypothesisId)
+  })
+
+  const entries = rawEntries.map((item) => item.entry)
+  const orthogonalHypotheses = rawEntries
+    .filter((item) => item.entry.classification === 'ORTHOGONAL_CANDIDATE')
+    .map((item) => item.hypothesis)
+
+  if (failedLineage.length > 0 && orthogonalHypotheses.length === 0) {
+    throw new Error(
+      'blind attribution step 2: all Step 1 competing hypotheses overlap prior failed lineage (NO_ORTHOGONAL_HYPOTHESIS)',
+    )
   }
 
   return { entries, orthogonalHypotheses }
@@ -710,7 +936,9 @@ export async function runTwoStepBlindProposalTurn(
     },
     signal,
   )
-  const competingHypotheses = parseBlindCompetingHypotheses(step1Transcript.assistantText)
+  const competingHypotheses = parseBlindCompetingHypotheses(step1Transcript.assistantText, {
+    blindView,
+  })
   const reconciliation = reconcileBlindHypothesesWithLineage({
     competingHypotheses,
     lineage: input.lineage,
@@ -748,6 +976,63 @@ export async function runTwoStepBlindProposalTurn(
 export interface V011BlindStep1ToolState {
   callCount: number
   excludedSubjectiveDigests: `sha256:${string}`[]
+  allowedEvidenceDigests: `sha256:${string}`[]
+}
+
+const EVIDENCE_OBJECT_REL_PATH = /^objects\/([0-9a-f]{64})$/
+const BLIND_SAFE_CONTRACT_SCHEMA_REL_PATH = /^schemas\/[A-Za-z0-9._-]+\.json$/
+const BLIND_SAFE_CONTRACT_EXACT_FILES: ReadonlySet<string> = new Set([
+  'capability-catalog.json',
+  'request.json',
+  'v0.1.1.md',
+])
+
+const REQUEST_LINEAGE_KEYS_TO_REDACT: ReadonlySet<string> = new Set(
+  [
+    'ancestorClusters',
+    'requiredParentEvidence',
+    'targetClusterSlug',
+    'selectedCluster',
+    'lineage',
+    'parentDigest',
+    'parentEntryDigest',
+    'parentRuntimeDigest',
+    'parentCandidateId',
+    'candidateId',
+  ].map(normalizeAttributionKey),
+)
+
+function isBlindSafeContractRelPath(rel: string): boolean {
+  return BLIND_SAFE_CONTRACT_EXACT_FILES.has(rel) || BLIND_SAFE_CONTRACT_SCHEMA_REL_PATH.test(rel)
+}
+
+function projectBlindStep1ContractContent(rel: string, rawUtf8: string): string {
+  if (rel === 'request.json') {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawUtf8) as unknown
+    } catch (cause) {
+      throw new Error('v0.1.1 blind step 1: contracts/request.json is not valid JSON', { cause })
+    }
+    if (!isRecord(parsed)) {
+      throw new Error('v0.1.1 blind step 1: contracts/request.json must be a JSON object')
+    }
+    const projected: Record<string, unknown> = {}
+    for (const key of Object.keys(parsed).sort(compareCodepoint)) {
+      const normalized = normalizeAttributionKey(key)
+      if (
+        REQUEST_LINEAGE_KEYS_TO_REDACT.has(normalized) ||
+        NORMALIZED_SUBJECTIVE_ATTRIBUTION_KEYS.has(normalized)
+      ) {
+        continue
+      }
+      projected[key] = parsed[key]
+    }
+    const cleaned = sanitizeBlindEvidenceValue(projected)
+    return canonicalV011(cleaned.sanitized)
+  }
+  const mediaType = rel.endsWith('.json') ? 'application/json' : 'text/markdown'
+  return sanitizeBlindEvidenceText(rawUtf8, mediaType).sanitizedText
 }
 
 function safeRelativePath(input: string): string {
@@ -772,13 +1057,14 @@ function insideRoot(root: string, relativePath: string): string {
 
 async function assertRegularNoLink(path: string): Promise<void> {
   const info = await lstat(path)
-  if (info.isSymbolicLink()) {
-    throw new Error('v0.1.1 blind step 1 tool: symbolic link access denied')
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new Error('v0.1.1 blind step 1 tool: symbolic link or non-regular file access denied')
   }
 }
 
-async function loadBlindEvidenceFilter(evidenceRoot: string): Promise<{
+export async function loadV011BlindEvidenceFilter(evidenceRoot: string): Promise<{
   allowedObjectDigests: Map<string, string>
+  allowedPrefixedDigests: `sha256:${string}`[]
   excludedSubjectiveDigests: `sha256:${string}`[]
   filteredManifestJson: string
 }> {
@@ -786,23 +1072,28 @@ async function loadBlindEvidenceFilter(evidenceRoot: string): Promise<{
   const raw = await readFile(manifestPath, 'utf8')
   const manifest = JSON.parse(raw) as ExportManifest
   const allowedObjectDigests = new Map<string, string>()
+  const allowedPrefixed: `sha256:${string}`[] = []
   const excluded: `sha256:${string}`[] = []
 
   const filteredObjects = manifest.objects.filter((entry) => {
     if (!ALLOWED_PROPOSER_LABELS.has(entry.label)) {
       throw new Error(`v0.1.1 blind step 1: disallowed export label ${entry.label}`)
     }
+    const normalized = normalizeDigest(entry.digest)
+    const hex = normalized.slice('sha256:'.length)
     if (SUBJECTIVE_ATTRIBUTION_MEDIA_TYPES.has(entry.mediaType)) {
-      excluded.push(normalizeDigest(entry.digest))
+      excluded.push(normalized)
       return false
     }
-    allowedObjectDigests.set(entry.digest, entry.mediaType)
+    allowedObjectDigests.set(hex, entry.mediaType)
+    allowedPrefixed.push(normalized)
     return true
   })
 
   return {
     allowedObjectDigests,
-    excludedSubjectiveDigests: excluded.sort(compareCodepoint),
+    allowedPrefixedDigests: [...new Set(allowedPrefixed)].sort(compareCodepoint),
+    excludedSubjectiveDigests: [...new Set(excluded)].sort(compareCodepoint),
     filteredManifestJson:
       JSON.stringify(
         {
@@ -837,16 +1128,75 @@ async function listBlindFiles(
           .slice(rootPath.length + 1)
           .split(sep)
           .join('/')
-        if (rootName === 'evidence' && rel.startsWith('objects/')) {
-          const digest = rel.slice('objects/'.length)
-          if (!allowedObjectDigests.has(digest)) continue
+        if (rootName === 'evidence') {
+          if (rel === 'manifest.json') {
+            output.push(rel)
+            continue
+          }
+          const objectMatch = EVIDENCE_OBJECT_REL_PATH.exec(rel)
+          if (objectMatch?.[1] !== undefined && allowedObjectDigests.has(objectMatch[1])) {
+            output.push(rel)
+          }
+          continue
         }
-        output.push(rel)
+        if (isBlindSafeContractRelPath(rel)) {
+          output.push(rel)
+        }
       }
     }
   }
   await walk(rootPath)
   return output
+}
+
+async function readSanitizedBlindStep1File(
+  rootName: 'evidence' | 'contracts',
+  roots: Pick<V011ToolRoots, 'evidence' | 'contracts'>,
+  normalizedRel: string,
+  filter: Awaited<ReturnType<typeof loadV011BlindEvidenceFilter>>,
+): Promise<string> {
+  if (rootName === 'evidence') {
+    if (normalizedRel === 'manifest.json') {
+      return filter.filteredManifestJson
+    }
+    const objectMatch = EVIDENCE_OBJECT_REL_PATH.exec(normalizedRel)
+    if (objectMatch?.[1] === undefined) {
+      throw new Error(
+        `v0.1.1 blind step 1: non-allowlisted evidence path is hidden during blind hypothesis enumeration (${normalizedRel})`,
+      )
+    }
+    const digest = objectMatch[1]
+    const mediaType = filter.allowedObjectDigests.get(digest)
+    if (mediaType === undefined) {
+      throw new Error(
+        'v0.1.1 blind step 1: subjective attribution artifact is hidden during blind hypothesis enumeration',
+      )
+    }
+    const fullPath = insideRoot(roots.evidence, normalizedRel)
+    await assertRegularNoLink(fullPath)
+    const bytes = await readFile(fullPath)
+    if (bytes.byteLength > 128 * 1024) {
+      throw new Error('v0.1.1 blind step 1: read exceeds 128 KiB')
+    }
+    const actualDigest = createHash('sha256').update(bytes).digest('hex')
+    if (actualDigest !== digest) {
+      throw new Error('v0.1.1 blind step 1: exported evidence object digest mismatch')
+    }
+    return sanitizeBlindEvidenceText(bytes.toString('utf8'), mediaType).sanitizedText
+  }
+
+  if (!isBlindSafeContractRelPath(normalizedRel)) {
+    throw new Error(
+      `v0.1.1 blind step 1: lineage-bearing or non-allowlisted contract file is hidden during blind hypothesis enumeration (${normalizedRel})`,
+    )
+  }
+  const fullPath = insideRoot(roots.contracts, normalizedRel)
+  await assertRegularNoLink(fullPath)
+  const bytes = await readFile(fullPath)
+  if (bytes.byteLength > 128 * 1024) {
+    throw new Error('v0.1.1 blind step 1: read exceeds 128 KiB')
+  }
+  return projectBlindStep1ContractContent(normalizedRel, bytes.toString('utf8'))
 }
 
 function renderToolText(value: string) {
@@ -855,9 +1205,11 @@ function renderToolText(value: string) {
 
 /**
  * Install read-only structurally blind Step 1 tools for v0.1.1 multi-file
- * proposals: exposes only `contracts` and blind-filtered `evidence` (hiding
- * `archive` and hiding `analysis+json`, `proposal+json`, and
- * `candidate-intent+json` artifacts while sanitizing subjective keys).
+ * proposals: exposes only blind-safe `contracts` projections and allowlisted
+ * `evidence` objects (hiding `archive`, `parent-evidence-binding.json`,
+ * `request.json` lineage fields, non-allowlisted `evidence` files, and all
+ * subjective `analysis+json`, `proposal+json`, `candidate-intent+json`,
+ * `mechanism-outcome+json`, and `rejection+json` artifacts).
  */
 export function installV011BlindStep1Tools(
   ctx: Context,
@@ -866,6 +1218,7 @@ export function installV011BlindStep1Tools(
   const state: V011BlindStep1ToolState = {
     callCount: 0,
     excludedSubjectiveDigests: [],
+    allowedEvidenceDigests: [],
   }
   const MAX_BLIND_STEP1_CALLS = 32
   const readRoots: Record<'evidence' | 'contracts', string> = {
@@ -893,8 +1246,9 @@ export function installV011BlindStep1Tools(
         if (args.root !== 'evidence' && args.root !== 'contracts') {
           throw new Error('v0.1.1 blind step 1: root is not accessible during blind attribution')
         }
-        const filter = await loadBlindEvidenceFilter(roots.evidence)
+        const filter = await loadV011BlindEvidenceFilter(roots.evidence)
         state.excludedSubjectiveDigests = filter.excludedSubjectiveDigests
+        state.allowedEvidenceDigests = filter.allowedPrefixedDigests
         const listed = await listBlindFiles(
           args.root,
           readRoots[args.root],
@@ -917,42 +1271,12 @@ export function installV011BlindStep1Tools(
         if (args.root !== 'evidence' && args.root !== 'contracts') {
           throw new Error('v0.1.1 blind step 1: root is not accessible during blind attribution')
         }
-        const filter = await loadBlindEvidenceFilter(roots.evidence)
+        const filter = await loadV011BlindEvidenceFilter(roots.evidence)
         state.excludedSubjectiveDigests = filter.excludedSubjectiveDigests
+        state.allowedEvidenceDigests = filter.allowedPrefixedDigests
         const normalizedRel = safeRelativePath(args.path)
-        if (args.root === 'evidence') {
-          if (normalizedRel === 'manifest.json') {
-            return renderToolText(filter.filteredManifestJson)
-          }
-          if (normalizedRel.startsWith('objects/')) {
-            const digest = normalizedRel.slice('objects/'.length)
-            const mediaType = filter.allowedObjectDigests.get(digest)
-            if (mediaType === undefined) {
-              throw new Error(
-                'v0.1.1 blind step 1: subjective attribution artifact is hidden during blind hypothesis enumeration',
-              )
-            }
-            const fullPath = insideRoot(roots.evidence, normalizedRel)
-            await assertRegularNoLink(fullPath)
-            const bytes = await readFile(fullPath)
-            if (bytes.byteLength > 128 * 1024) {
-              throw new Error('v0.1.1 blind step 1: read exceeds 128 KiB')
-            }
-            const actualDigest = createHash('sha256').update(bytes).digest('hex')
-            if (actualDigest !== digest) {
-              throw new Error('v0.1.1 blind step 1: exported evidence object digest mismatch')
-            }
-            const cleaned = sanitizeBlindEvidenceText(bytes.toString('utf8'), mediaType)
-            return renderToolText(cleaned.sanitizedText)
-          }
-        }
-        const fullPath = insideRoot(readRoots[args.root], normalizedRel)
-        await assertRegularNoLink(fullPath)
-        const bytes = await readFile(fullPath)
-        if (bytes.byteLength > 128 * 1024) {
-          throw new Error('v0.1.1 blind step 1: read exceeds 128 KiB')
-        }
-        return renderToolText(bytes.toString('utf8'))
+        const content = await readSanitizedBlindStep1File(args.root, roots, normalizedRel, filter)
+        return renderToolText(content)
       }),
     }),
   )
@@ -972,8 +1296,9 @@ export function installV011BlindStep1Tools(
         if (args.root !== 'evidence' && args.root !== 'contracts') {
           throw new Error('v0.1.1 blind step 1: root is not accessible during blind attribution')
         }
-        const filter = await loadBlindEvidenceFilter(roots.evidence)
+        const filter = await loadV011BlindEvidenceFilter(roots.evidence)
         state.excludedSubjectiveDigests = filter.excludedSubjectiveDigests
+        state.allowedEvidenceDigests = filter.allowedPrefixedDigests
         const relFiles = await listBlindFiles(
           args.root,
           readRoots[args.root],
@@ -982,16 +1307,10 @@ export function installV011BlindStep1Tools(
         const hits: string[] = []
         for (const rel of relFiles) {
           let content: string
-          if (args.root === 'evidence' && rel === 'manifest.json') {
-            content = filter.filteredManifestJson
-          } else {
-            const bytes = await readFile(insideRoot(readRoots[args.root], rel))
-            if (bytes.byteLength > 128 * 1024) continue
-            const mediaType =
-              args.root === 'evidence' && rel.startsWith('objects/')
-                ? (filter.allowedObjectDigests.get(rel.slice('objects/'.length)) ?? 'text/plain')
-                : 'text/plain'
-            content = sanitizeBlindEvidenceText(bytes.toString('utf8'), mediaType).sanitizedText
+          try {
+            content = await readSanitizedBlindStep1File(args.root, roots, rel, filter)
+          } catch {
+            continue
           }
           for (const [index, line] of content.split('\n').entries()) {
             if (line.includes(args.query)) {

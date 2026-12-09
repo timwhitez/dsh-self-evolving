@@ -3,7 +3,11 @@ import { createHash } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import SystemPrompt, { renderPrompt, type PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
+import SystemPrompt, {
+  renderContextSnapshot,
+  renderPrompt,
+  type PromptAssembly,
+} from '@deepseek-ai/dsh-system-prompt'
 import { pathToFileURL } from 'node:url'
 import {
   compareCodepoint,
@@ -98,6 +102,8 @@ try {
     assembler: runtime.systemPrompt,
     policy: holdingCostPolicy,
     renderPrompt: (assembly: PromptAssemblyLike) => renderPrompt(assembly as PromptAssembly),
+    renderContext: (assembly: PromptAssemblyLike) =>
+      renderContextSnapshot(assembly as PromptAssembly),
     async mountCandidate() {
       await runtime.loader.create({
         id: 'dsh-self-evolving-admission-candidate',
@@ -119,7 +125,16 @@ try {
   }
 
   const assembly = await runtime.systemPrompt.assemble()
-  const rendered = assembly.sections.map((section) => `${section.name}\n${section.text}`).join('\n')
+  const renderedSections = assembly.sections
+    .map((section) => `${section.name}\n${section.text}`)
+    .join('\n')
+  const renderedContexts = assembly.contexts
+    .map((context) => `${context.name}\n${context.text}`)
+    .join('\n')
+  const rendered =
+    renderedContexts.length === 0
+      ? renderedSections
+      : `${renderedSections}\n--contexts--\n${renderedContexts}`
   receipt = {
     schemaVersion: 1,
     mode,

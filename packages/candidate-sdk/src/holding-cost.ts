@@ -38,7 +38,7 @@ export type LoaderHoldingCostRejectClassification =
 
 export interface AssembledPromptSectionLike {
   readonly name: string
-  readonly text: string
+  readonly text: string | ((context: Record<string, unknown>) => string)
 }
 
 export interface AssembledToolSchemaLike {
@@ -65,9 +65,18 @@ export interface RequestAssemblySnapshot {
   sectionNames: string[]
   sectionBytesByName: Record<string, number>
   sectionDigestsByName: Record<string, `sha256:${string}`>
+  contextText: string
+  contextBytes: number
+  contextDigest: `sha256:${string}`
+  wireContexts: string
+  contextNames: string[]
+  contextBytesByName: Record<string, number>
+  contextDigestsByName: Record<string, `sha256:${string}`>
   toolSchemasCanonical: string
+  wireToolSchemas: string
   toolSchemaBytes: number
   toolSchemasDigest: `sha256:${string}`
+  wireToolSchemasDigest: `sha256:${string}`
   toolNames: string[]
   toolBytesByName: Record<string, number>
   toolDigestsByName: Record<string, `sha256:${string}`>
@@ -78,13 +87,16 @@ export interface RequestAssemblySnapshot {
 
 export interface HoldingCostMeasurement {
   addedSystemPromptBytes: number
+  addedContextBytes: number
   addedToolSchemaBytes: number
   holdingCostBytes: number
   holdingCostTokens: number
   addedSections: string[]
+  addedContexts: string[]
   addedTools: string[]
   prefixStable: boolean
   systemPromptStable: boolean
+  contextStable: boolean
   toolSchemasStable: boolean
   firstDiffByteOffset: number | null
   baselinePrefixDigest: `sha256:${string}`
@@ -186,15 +198,20 @@ export async function loadHoldingCostPolicyFromBudgetFile(
 const VARIABLE_NAME = /^[a-z][a-z0-9_]*$/
 const GROUP_AT = /^\{\{([^{}]*)\}\}/
 
-/**
- * Interpolate strict `{{variable}}` references identically to
- * `@deepseek-ai/dsh-system-prompt`'s `renderPrompt`.
- */
-export function interpolatePromptSectionText(
-  section: AssembledPromptSectionLike,
-  variables: Readonly<Record<string, string | undefined>> = {},
+function resolveEntryText(
+  entry: AssembledPromptSectionLike,
+  assembleContext: Record<string, unknown> = {},
 ): string {
-  const text = section.text
+  return typeof entry.text === 'function' ? entry.text(assembleContext) : entry.text
+}
+
+function interpolatePromptEntryText(
+  entry: AssembledPromptSectionLike,
+  variables: Readonly<Record<string, string | undefined>> = {},
+  kind: 'section' | 'context' = 'section',
+  assembleContext: Record<string, unknown> = {},
+): string {
+  const text = resolveEntryText(entry, assembleContext)
   let result = ''
   let last = 0
   for (let open = text.indexOf('{{'); open >= 0; open = text.indexOf('{{', last)) {
@@ -202,7 +219,7 @@ export function interpolatePromptSectionText(
     if (group === null) {
       if (text.indexOf('}}', open + 2) >= 0) {
         throw new Error(
-          `malformed prompt variable reference at "${text.slice(open, open + 16)}…" in section "${section.name}"`,
+          `malformed prompt variable reference at "${text.slice(open, open + 16)}…" in ${kind} "${entry.name}"`,
         )
       }
       result += text.slice(last, open + 2)
@@ -212,19 +229,19 @@ export function interpolatePromptSectionText(
     const name = group[0].slice(2, -2)
     if (!VARIABLE_NAME.test(name)) {
       throw new Error(
-        `malformed prompt variable reference "{{${name}}}" in section "${section.name}"`,
+        `malformed prompt variable reference "{{${name}}}" in ${kind} "${entry.name}"`,
       )
     }
     if (!Object.hasOwn(variables, name)) {
       const known = Object.keys(variables).sort(compareCodepoint)
       throw new Error(
-        `unknown prompt variable "{{${name}}}" in section "${section.name}"; registered variables: ${known.length > 0 ? known.join(', ') : '(none)'}`,
+        `unknown prompt variable "{{${name}}}" in ${kind} "${entry.name}"; registered variables: ${known.length > 0 ? known.join(', ') : '(none)'}`,
       )
     }
     const value = variables[name]
     if (value === undefined) {
       throw new Error(
-        `prompt variable "{{${name}}}" has no value for this assembly (section "${section.name}")`,
+        `prompt variable "{{${name}}}" has no value for this assembly (${kind} "${entry.name}")`,
       )
     }
     result += text.slice(last, open) + value
@@ -233,12 +250,72 @@ export function interpolatePromptSectionText(
   return result + text.slice(last)
 }
 
+/**
+ * Interpolate strict `{{variable}}` references identically to
+ * `@deepseek-ai/dsh-system-prompt`'s `renderPrompt`.
+ */
+export function interpolatePromptSectionText(
+  section: AssembledPromptSectionLike,
+  variables: Readonly<Record<string, string | undefined>> = {},
+): string {
+  return interpolatePromptEntryText(section, variables, 'section')
+}
+
 export function renderAssembledSystemPrompt(assembly: PromptAssemblyLike): string {
   const variables = assembly.variables ?? {}
   return assembly.sections
-    .map((section) => interpolatePromptSectionText(section, variables))
+    .map((section) => interpolatePromptEntryText(section, variables, 'section'))
     .filter((text) => text.length > 0)
     .join('\n\n')
+}
+
+/**
+ * Render non-empty dynamic `assembly.contexts` entries identically to
+ * `@deepseek-ai/dsh-system-prompt`'s `renderContextSections`.
+ */
+export function renderAssembledContextSections(
+  assembly: PromptAssemblyLike,
+  assembleContext: Record<string, unknown> = {},
+): Array<{ name: string; text: string }> {
+  const variables = assembly.variables ?? {}
+  return (assembly.contexts ?? [])
+    .map((context) => ({
+      name: context.name,
+      text: interpolatePromptEntryText(context, variables, 'context', assembleContext),
+    }))
+    .filter((section) => section.text.length > 0)
+}
+
+/**
+ * Render the durable user-role dynamic context snapshot identically to
+ * `@deepseek-ai/dsh-system-prompt`'s `renderContextSnapshot` / `joinContextSections`.
+ */
+export function renderAssembledContextSnapshot(
+  assembly: PromptAssemblyLike,
+  assembleContext: Record<string, unknown> = {},
+): string {
+  const sections = renderAssembledContextSections(assembly, assembleContext)
+  const body = sections.map((section) => section.text).join('\n\n')
+  if (body.length === 0) return ''
+  return `Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n${body}`
+}
+
+/**
+ * Serialize inline tool schemas in exact wire order (preserving both array
+ * ordering and nested object property insertion order) so wire-level mutations
+ * across consecutive turns cannot hide behind key-sorted canonical JSON.
+ */
+export function serializeWireInlineToolSchemas(
+  tools: readonly AssembledToolSchemaLike[] | undefined,
+): string {
+  if (tools === undefined || tools.length === 0) return ''
+  return JSON.stringify(
+    tools.map((tool) => ({
+      name: tool.name,
+      description: tool.description ?? '',
+      parameters: tool.parameters ?? null,
+    })),
+  )
 }
 
 export function canonicalizeInlineToolSchemas(
@@ -278,7 +355,11 @@ export function canonicalizeInlineToolSchemas(
     toolNames.push(item.name)
     const byteLen = Buffer.byteLength(item.serialized, 'utf8')
     toolBytesByName[item.name] = (toolBytesByName[item.name] ?? 0) + byteLen
-    toolDigestsByName[item.name] = sha256(item.serialized)
+    const prevDigest = toolDigestsByName[item.name]
+    toolDigestsByName[item.name] =
+      prevDigest === undefined
+        ? sha256(item.serialized)
+        : sha256(`${prevDigest}\n${item.serialized}`)
   }
 
   return {
@@ -289,32 +370,100 @@ export function canonicalizeInlineToolSchemas(
   }
 }
 
+export interface SnapshotPromptAssemblyOptions {
+  assembleContext?: Record<string, unknown>
+  renderPrompt?: (assembly: PromptAssemblyLike) => string
+  renderContext?: (assembly: PromptAssemblyLike) => string
+}
+
 export function snapshotPromptAssembly(
   assembly: PromptAssemblyLike,
-  options?: { renderPrompt?: (assembly: PromptAssemblyLike) => string },
+  options?: SnapshotPromptAssemblyOptions,
 ): RequestAssemblySnapshot {
   const variables = assembly.variables ?? {}
+  const assembleContext = options?.assembleContext ?? {}
+  const resolvedSections = assembly.sections.map((section) => ({
+    name: section.name,
+    text: resolveEntryText(section, assembleContext),
+  }))
+  const resolvedContexts = (assembly.contexts ?? []).map((context) => ({
+    name: context.name,
+    text: resolveEntryText(context, assembleContext),
+  }))
+  const resolvedAssembly: PromptAssemblyLike = {
+    ...assembly,
+    sections: resolvedSections,
+    contexts: resolvedContexts,
+  }
+
   const systemPromptText =
     options?.renderPrompt !== undefined
-      ? options.renderPrompt(assembly)
-      : renderAssembledSystemPrompt(assembly)
+      ? options.renderPrompt(resolvedAssembly)
+      : renderAssembledSystemPrompt(resolvedAssembly)
   const systemPromptBytes = Buffer.byteLength(systemPromptText, 'utf8')
   const systemPromptDigest = sha256(systemPromptText)
 
   const sectionBytesByName: Record<string, number> = {}
   const sectionDigestsByName: Record<string, `sha256:${string}`> = {}
-  for (const section of assembly.sections) {
-    const renderedSection = interpolatePromptSectionText(section, variables)
-    sectionBytesByName[section.name] = Buffer.byteLength(renderedSection, 'utf8')
-    sectionDigestsByName[section.name] = sha256(renderedSection)
+  for (const section of resolvedSections) {
+    const renderedSection = interpolatePromptEntryText(
+      section,
+      variables,
+      'section',
+      assembleContext,
+    )
+    sectionBytesByName[section.name] =
+      (sectionBytesByName[section.name] ?? 0) + Buffer.byteLength(renderedSection, 'utf8')
+    const prevDigest = sectionDigestsByName[section.name]
+    sectionDigestsByName[section.name] =
+      prevDigest === undefined
+        ? sha256(renderedSection)
+        : sha256(`${prevDigest}\n${renderedSection}`)
   }
   const sectionNames = Object.keys(sectionBytesByName).sort(compareCodepoint)
 
+  const contextText =
+    options?.renderContext !== undefined
+      ? options.renderContext(resolvedAssembly)
+      : renderAssembledContextSnapshot(resolvedAssembly, assembleContext)
+  const contextBytes = Buffer.byteLength(contextText, 'utf8')
+
+  const renderedOrderedContexts: Array<{ name: string; text: string }> = []
+  const contextBytesByName: Record<string, number> = {}
+  const contextDigestsByName: Record<string, `sha256:${string}`> = {}
+  for (const context of resolvedContexts) {
+    const renderedContext = interpolatePromptEntryText(
+      context,
+      variables,
+      'context',
+      assembleContext,
+    )
+    renderedOrderedContexts.push({ name: context.name, text: renderedContext })
+    contextBytesByName[context.name] =
+      (contextBytesByName[context.name] ?? 0) + Buffer.byteLength(renderedContext, 'utf8')
+    const prevDigest = contextDigestsByName[context.name]
+    contextDigestsByName[context.name] =
+      prevDigest === undefined
+        ? sha256(renderedContext)
+        : sha256(`${prevDigest}\n${renderedContext}`)
+  }
+  const contextNames = Object.keys(contextBytesByName).sort(compareCodepoint)
+  const wireContexts =
+    renderedOrderedContexts.length === 0 ? '' : JSON.stringify(renderedOrderedContexts)
+  const contextDigest = sha256(`${contextText}\n${wireContexts}`)
+
   const tools = canonicalizeInlineToolSchemas(assembly.tools)
+  const wireToolSchemas = serializeWireInlineToolSchemas(assembly.tools)
   const toolSchemaBytes = Buffer.byteLength(tools.canonical, 'utf8')
   const toolSchemasDigest = sha256(tools.canonical)
+  const wireToolSchemasDigest = sha256(wireToolSchemas)
 
-  const prefixText = `${systemPromptText}\n--DSH_STATIC_TOOLS--\n${tools.canonical}`
+  const prefixParts = [systemPromptText]
+  if (contextText.length > 0 || wireContexts.length > 0) {
+    prefixParts.push('--DSH_DYNAMIC_CONTEXT--', contextText, wireContexts)
+  }
+  prefixParts.push('--DSH_STATIC_TOOLS--', wireToolSchemas)
+  const prefixText = prefixParts.join('\n')
   const staticPrefixBytes = Uint8Array.from(Buffer.from(prefixText, 'utf8'))
 
   return {
@@ -324,9 +473,18 @@ export function snapshotPromptAssembly(
     sectionNames,
     sectionBytesByName,
     sectionDigestsByName,
+    contextText,
+    contextBytes,
+    contextDigest,
+    wireContexts,
+    contextNames,
+    contextBytesByName,
+    contextDigestsByName,
     toolSchemasCanonical: tools.canonical,
+    wireToolSchemas,
     toolSchemaBytes,
     toolSchemasDigest,
+    wireToolSchemasDigest,
     toolNames: tools.toolNames,
     toolBytesByName: tools.toolBytesByName,
     toolDigestsByName: tools.toolDigestsByName,
@@ -338,16 +496,10 @@ export function snapshotPromptAssembly(
 
 export async function captureRequestAssemblySnapshot(
   assembler: SystemPromptAssemblerLike,
-  options?: {
-    assembleContext?: Record<string, unknown>
-    renderPrompt?: (assembly: PromptAssemblyLike) => string
-  },
+  options?: SnapshotPromptAssemblyOptions,
 ): Promise<RequestAssemblySnapshot> {
   const assembly = await assembler.assemble(options?.assembleContext)
-  return snapshotPromptAssembly(
-    assembly,
-    options?.renderPrompt === undefined ? undefined : { renderPrompt: options.renderPrompt },
-  )
+  return snapshotPromptAssembly(assembly, options)
 }
 
 export function findFirstDiffByteOffset(left: Uint8Array, right: Uint8Array): number | null {
@@ -374,9 +526,14 @@ export function evaluateLoaderHoldingCostGate(input: {
   )
   const systemPromptStable =
     input.afterTurn1.systemPromptDigest === input.afterTurn2.systemPromptDigest
+  const contextStable =
+    input.afterTurn1.contextDigest === input.afterTurn2.contextDigest &&
+    input.afterTurn1.wireContexts === input.afterTurn2.wireContexts
   const toolSchemasStable =
-    input.afterTurn1.toolSchemasDigest === input.afterTurn2.toolSchemasDigest
-  const prefixStable = firstDiffByteOffset === null && systemPromptStable && toolSchemasStable
+    input.afterTurn1.toolSchemasDigest === input.afterTurn2.toolSchemasDigest &&
+    input.afterTurn1.wireToolSchemasDigest === input.afterTurn2.wireToolSchemasDigest
+  const prefixStable =
+    firstDiffByteOffset === null && systemPromptStable && contextStable && toolSchemasStable
 
   const addedSections = input.afterTurn1.sectionNames
     .filter(
@@ -396,6 +553,21 @@ export function evaluateLoaderHoldingCostGate(input: {
   )
   const addedSystemPromptBytes = Math.max(netSystemPromptDelta, contributedSectionBytes)
 
+  const addedContexts = input.afterTurn1.contextNames
+    .filter(
+      (name) =>
+        input.before.contextDigestsByName[name] !== input.afterTurn1.contextDigestsByName[name],
+    )
+    .sort(compareCodepoint)
+  let contributedContextBytes = 0
+  for (const name of addedContexts) {
+    const afterBytes = input.afterTurn1.contextBytesByName[name] ?? 0
+    const beforeBytes = input.before.contextBytesByName[name] ?? 0
+    if (afterBytes > beforeBytes) contributedContextBytes += afterBytes - beforeBytes
+  }
+  const netContextDelta = Math.max(0, input.afterTurn1.contextBytes - input.before.contextBytes)
+  const addedContextBytes = Math.max(netContextDelta, contributedContextBytes)
+
   const addedTools = input.afterTurn1.toolNames
     .filter(
       (name) => input.before.toolDigestsByName[name] !== input.afterTurn1.toolDigestsByName[name],
@@ -413,19 +585,22 @@ export function evaluateLoaderHoldingCostGate(input: {
   )
   const addedToolSchemaBytes = Math.max(netToolSchemaDelta, contributedToolBytes)
 
-  const holdingCostBytes = addedSystemPromptBytes + addedToolSchemaBytes
+  const holdingCostBytes = addedSystemPromptBytes + addedContextBytes + addedToolSchemaBytes
   const holdingCostTokens =
     holdingCostBytes === 0 ? 0 : Math.ceil(holdingCostBytes / policy.bytesPerTokenEstimate)
 
   const measurement: HoldingCostMeasurement = {
     addedSystemPromptBytes,
+    addedContextBytes,
     addedToolSchemaBytes,
     holdingCostBytes,
     holdingCostTokens,
     addedSections,
+    addedContexts,
     addedTools: [...new Set(addedTools)].sort(compareCodepoint),
     prefixStable,
     systemPromptStable,
+    contextStable,
     toolSchemasStable,
     firstDiffByteOffset,
     baselinePrefixDigest: input.before.staticPrefixDigest,
@@ -473,11 +648,17 @@ export async function probeCandidateHoldingCost(input: {
   mountCandidate: () => Promise<void>
   policy?: HoldingCostPolicy
   renderPrompt?: (assembly: PromptAssemblyLike) => string
+  renderContext?: (assembly: PromptAssemblyLike) => string
   betweenAssemblies?: () => Promise<void>
 }): Promise<LoaderHoldingCostGateResult> {
   const policy = validateHoldingCostPolicy(input.policy ?? DEFAULT_HOLDING_COST_POLICY)
-  const snapshotOpts =
-    input.renderPrompt === undefined ? undefined : { renderPrompt: input.renderPrompt }
+  const snapshotOpts: SnapshotPromptAssemblyOptions | undefined =
+    input.renderPrompt === undefined && input.renderContext === undefined
+      ? undefined
+      : {
+          ...(input.renderPrompt === undefined ? {} : { renderPrompt: input.renderPrompt }),
+          ...(input.renderContext === undefined ? {} : { renderContext: input.renderContext }),
+        }
 
   const before = await captureRequestAssemblySnapshot(input.assembler, snapshotOpts)
   await input.mountCandidate()
