@@ -8,5 +8,5 @@
     "noEmit": false
   },
   "include": ["src"],
-  "references": [{ "path": "../candidate-baseline" }]
+  "references": [{ "path": "../candidate-baseline" }, { "path": "../candidate-sdk" }]
 }

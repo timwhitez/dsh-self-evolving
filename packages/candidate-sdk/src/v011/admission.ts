@@ -28,6 +28,12 @@ import {
   type ResourceDomainReceipt,
   type ResourcePolicyV1,
 } from '../resource-domain.js'
+import {
+  DEFAULT_HOLDING_COST_POLICY,
+  validateHoldingCostPolicy,
+  type HoldingCostMeasurement,
+  type HoldingCostPolicy,
+} from '../holding-cost.js'
 import { spawnResourceBoundSandbox, type WritableSandboxMount } from '../resource-sandbox.js'
 import { freezeSourceTree } from '../source-snapshot.js'
 import { assertV011, digestV011, V011_PROTOCOL } from './contract.js'
@@ -41,6 +47,7 @@ export interface V011LoaderProbeReceipt {
   componentInventory: string[]
   promptSections: string[]
   replayDigest: `sha256:${string}`
+  holdingCost?: HoldingCostMeasurement
   leakedHandles: string[]
   resource: ResourceDomainReceipt
 }
@@ -594,6 +601,7 @@ async function runLoaderProbe(input: {
   runtimePackageName: string
   candidateId: string
   mode: 'solve' | 'propose'
+  holdingCostPolicy: HoldingCostPolicy
 }): Promise<V011LoaderProbeReceipt> {
   const runtime = join(input.capsuleRoot, 'runtime')
   const candidateEntry = `/runtime/node_modules/${input.runtimePackageName}/lib/index.js`
@@ -637,7 +645,13 @@ async function runLoaderProbe(input: {
     bwrapArgs: args,
     sandboxNode: '/runtime/node',
     targetCommand: '/runtime/node',
-    targetArgs: [worker, candidateEntry, input.candidateId, input.mode],
+    targetArgs: [
+      worker,
+      candidateEntry,
+      input.candidateId,
+      input.mode,
+      JSON.stringify(input.holdingCostPolicy),
+    ],
     mounts: V011_LOADER_WRITABLE_MOUNTS_V1,
     policy: CANDIDATE_RUNTIME_RESOURCE_POLICY_V1,
     timeoutMs: 60_000,
@@ -1011,7 +1025,11 @@ export async function admitV011Candidate(input: {
   runnerFiles?: Record<string, string>
   provenanceJson: string
   sbomJson: string
+  holdingCostPolicy?: HoldingCostPolicy
 }): Promise<V011AdmissionOutput> {
+  const holdingCostPolicy = validateHoldingCostPolicy(
+    input.holdingCostPolicy ?? DEFAULT_HOLDING_COST_POLICY,
+  )
   const frozenSource = await freezeSourceTree(input.sourceRoot)
   try {
     // Containment, tests, identity, policy, schema and compilation all consume
@@ -1077,12 +1095,14 @@ export async function admitV011Candidate(input: {
       runtimePackageName: runtimeSource.packageName,
       candidateId: candidateDigest,
       mode: 'solve',
+      holdingCostPolicy,
     })
     const propose = await runLoaderProbe({
       capsuleRoot: capsule.capsuleDir,
       runtimePackageName: runtimeSource.packageName,
       candidateId: candidateDigest,
       mode: 'propose',
+      holdingCostPolicy,
     })
     const fixedReplay = digestV011({ solve: solve.replayDigest, propose: propose.replayDigest })
     const resourceReceipt = assertV011AdmissionResourceReceipt(

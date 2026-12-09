@@ -7,6 +7,7 @@ import {
   deterministicSplit,
   sampleCalibrationStratum,
   buildBudgetModel,
+  DEFAULT_HOLDING_COST_BUDGET_POLICY,
   DEFAULT_TARGETS,
   type TaskMeta,
   type CalibrationSample,
@@ -175,5 +176,15 @@ describe('budget model + CALIBRATION_INFEASIBLE gate (spec 07 §7)', () => {
         buildBudgetModel(valid, { targets: { ...DEFAULT_TARGETS, reserveFraction } }).reason,
       ).toMatch(/reserveFraction must be/)
     }
+    expect(
+      buildBudgetModel(valid, {
+        holdingCostPolicy: { ...DEFAULT_HOLDING_COST_BUDGET_POLICY, maxHoldingCostBytes: 0 },
+      }).reason,
+    ).toMatch(/maxHoldingCostBytes must be/)
+    expect(
+      buildBudgetModel(valid, {
+        holdingCostPolicy: { ...DEFAULT_HOLDING_COST_BUDGET_POLICY, prefixCacheAlpha: 1.5 },
+      }).reason,
+    ).toMatch(/prefixCacheAlpha must be/)
   })
 })

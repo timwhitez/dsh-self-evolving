@@ -3,7 +3,7 @@
  *
  * Inputs: measured per-trial cost (USD) and wall-time (sec) from the
  * calibration pilot. Outputs: the frozen run budget
- *   B_eval, B_prop, k_sealed, concurrency, reserve
+ *   B_eval, B_prop, k_sealed, concurrency, reserve, holdingCostPolicy
  * and a FEASIBLE / CALIBRATION_INFEASIBLE verdict.
  *
  * The model extrapolates the full-search cost from the calibration sample and
@@ -32,6 +32,24 @@ export const DEFAULT_TARGETS: BudgetTargets = {
   reserveFraction: 0.2,
 }
 
+export interface HoldingCostBudgetPolicy {
+  /** Maximum static candidate holding cost h_c in UTF-8 bytes (system prompt + inline tool schemas). */
+  maxHoldingCostBytes: number
+  /** Maximum static candidate holding cost h_c in estimated tokens. */
+  maxHoldingCostTokens: number
+  /** Deterministic UTF-8 bytes-per-token divisor for static h_c estimation. */
+  bytesPerTokenEstimate: number
+  /** Prefix-cache effective holding-cost discount factor alpha_c in [0, 1]. */
+  prefixCacheAlpha: number
+}
+
+export const DEFAULT_HOLDING_COST_BUDGET_POLICY: HoldingCostBudgetPolicy = {
+  maxHoldingCostBytes: 8192,
+  maxHoldingCostTokens: 2048,
+  bytesPerTokenEstimate: 4,
+  prefixCacheAlpha: 0.1,
+}
+
 export interface FrozenBudget {
   /** Total development agent-task trial budget. */
   B_eval: number
@@ -43,6 +61,8 @@ export interface FrozenBudget {
   concurrency: number
   /** Reserve fraction. */
   reserveFraction: number
+  /** Static context holding-cost ceiling and prefix-cache accounting policy. */
+  holdingCostPolicy: HoldingCostBudgetPolicy
   /** Predicted p90 total cost (USD). */
   predictedP90CostUsd: number
   /** Predicted p90 total wall (sec). */
@@ -72,6 +92,7 @@ export function buildBudgetModel(
     concurrency?: number
     targets?: BudgetTargets
     B_prop_usd?: number
+    holdingCostPolicy?: HoldingCostBudgetPolicy
   } = {},
 ): FrozenBudget {
   const K = opts.K ?? 80
@@ -79,6 +100,7 @@ export function buildBudgetModel(
   const concurrency = opts.concurrency ?? 4
   const targets = opts.targets ?? DEFAULT_TARGETS
   const B_prop_usd = opts.B_prop_usd ?? 40
+  const holdingCostPolicy = opts.holdingCostPolicy ?? DEFAULT_HOLDING_COST_BUDGET_POLICY
 
   const invalid = (reason: string): FrozenBudget => ({
     B_eval: 0,
@@ -86,6 +108,7 @@ export function buildBudgetModel(
     k_sealed,
     concurrency,
     reserveFraction: targets.reserveFraction,
+    holdingCostPolicy,
     predictedP90CostUsd: Number.NaN,
     predictedP90WallSec: Number.NaN,
     feasible: false,
@@ -118,6 +141,23 @@ export function buildBudgetModel(
   ) {
     return invalid('targets.reserveFraction must be finite and within [0, 1)')
   }
+  if (!isPositiveSafeInteger(holdingCostPolicy.maxHoldingCostBytes)) {
+    return invalid('holdingCostPolicy.maxHoldingCostBytes must be a positive safe integer')
+  }
+  if (!isPositiveSafeInteger(holdingCostPolicy.maxHoldingCostTokens)) {
+    return invalid('holdingCostPolicy.maxHoldingCostTokens must be a positive safe integer')
+  }
+  if (!isPositiveSafeInteger(holdingCostPolicy.bytesPerTokenEstimate)) {
+    return invalid('holdingCostPolicy.bytesPerTokenEstimate must be a positive safe integer')
+  }
+  if (
+    !Number.isFinite(holdingCostPolicy.prefixCacheAlpha) ||
+    holdingCostPolicy.prefixCacheAlpha < 0 ||
+    holdingCostPolicy.prefixCacheAlpha > 1 ||
+    Object.is(holdingCostPolicy.prefixCacheAlpha, -0)
+  ) {
+    return invalid('holdingCostPolicy.prefixCacheAlpha must be finite and within [0, 1]')
+  }
 
   if (samples.length === 0) {
     return {
@@ -126,6 +166,7 @@ export function buildBudgetModel(
       k_sealed,
       concurrency,
       reserveFraction: targets.reserveFraction,
+      holdingCostPolicy,
       predictedP90CostUsd: 0,
       predictedP90WallSec: 0,
       feasible: false,
@@ -190,6 +231,7 @@ export function buildBudgetModel(
     k_sealed,
     concurrency,
     reserveFraction: targets.reserveFraction,
+    holdingCostPolicy,
     predictedP90CostUsd,
     predictedP90WallSec,
     feasible,

@@ -10,7 +10,9 @@ import {
   CANDIDATE_BUILD_WRITABLE_MOUNTS_V1,
   canonicalizeV011Tree,
   canonicalV011,
+  DEFAULT_HOLDING_COST_POLICY,
   digestV011,
+  loadHoldingCostPolicyFromBudgetFile,
   v011SchemaDigest,
   freezeCapabilityCatalog,
   materializeV011ChildSlot,
@@ -18,6 +20,7 @@ import {
   snapshotV011Tree,
   V011_PROTOCOL,
   type FrozenCapabilityCatalog,
+  type HoldingCostPolicy,
   type ResourceDomainReceipt,
 } from '@dsh-self-evolving/candidate-sdk'
 import {
@@ -37,7 +40,9 @@ import {
 import {
   TrustedResponsesAdapter,
   createProposalGatewayLlmHandler,
+  detectRepeatedDevFailures,
   startProposalGateway,
+  type LineageAttemptRecord,
   type ProposalGatewayRoute,
 } from '@dsh-self-evolving/proposer'
 import { claimStagingDir, clearBuildIntent, publishClaimedStagingDir } from './build-claim.js'
@@ -94,6 +99,13 @@ const SCHEMAS = [
 
 function sha(bytes: string | Uint8Array): `sha256:${string}` {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`
+}
+
+async function resolveV011HoldingCostPolicy(repoRoot: string): Promise<HoldingCostPolicy> {
+  const budgetPath = join(repoRoot, 'evidence', 'calibration', 'budget-model.json')
+  const info = await stat(budgetPath).catch(() => null)
+  if (info?.isFile() !== true) return DEFAULT_HOLDING_COST_POLICY
+  return loadHoldingCostPolicyFromBudgetFile(budgetPath)
 }
 
 function assertProposalResourceReceipt(value: unknown): ResourceDomainReceipt {
@@ -463,6 +475,7 @@ async function prepareBaseline(
     }
     await assertV011('migration-receipt', migration)
     await writeExclusive(join(staging, 'migration-receipt.json'), canonicalV011(migration) + '\n')
+    const holdingCostPolicy = await resolveV011HoldingCostPolicy(config.repoRoot)
     const admission = await admitV011Candidate({
       sourceRoot: tree,
       toolchainRoot: config.repoRoot,
@@ -478,10 +491,12 @@ async function prepareBaseline(
         model: config.model,
       }),
       sbomJson: JSON.stringify({ spdxVersion: 'SPDX-2.3' }),
+      holdingCostPolicy,
     })
     if (admission.buildReceipt.runtimePackageName === undefined) {
       throw new Error('v0.1.1 baseline: runtime package identity missing')
     }
+    const solveHoldingCost = admission.loader.solve.holdingCost
     const built: BuiltCandidate = {
       ...v011BuiltIdentity(admission.receipt),
       capsuleDigest: admission.receipt.capsuleDigest,
@@ -490,6 +505,12 @@ async function prepareBaseline(
       evidenceRefs: [],
       capsuleRoot: join(root, 'capsule'),
       runtimePackageName: admission.buildReceipt.runtimePackageName,
+      ...(solveHoldingCost === undefined
+        ? {}
+        : {
+            holdingCostBytes: solveHoldingCost.holdingCostBytes,
+            holdingCostTokens: solveHoldingCost.holdingCostTokens,
+          }),
     }
     await writeExclusive(
       join(staging, 'admission-receipt.json'),
@@ -885,6 +906,11 @@ async function realV011Proposal(
     if (route.baseUrl !== lockedRoute.endpoint) {
       throw new Error('v0.1.1 proposer: trusted route differs from frozen config')
     }
+    const controllerStatus = await readControllerStatus(config as never)
+    const blindCounterAttribution = deriveV011BlindCounterAttribution({
+      observations: controllerStatus.state.observations,
+      candidates: controllerStatus.state.candidates,
+    })
     await writeFile(
       join(contractsInput, 'request.json'),
       JSON.stringify({
@@ -902,6 +928,7 @@ async function realV011Proposal(
         ancestorClusters:
           input.parent.targetClusterSlug === undefined ? [] : [input.parent.targetClusterSlug],
         ...(requiredParentEvidence === undefined ? {} : { requiredParentEvidence }),
+        ...(blindCounterAttribution === undefined ? {} : { blindCounterAttribution }),
       }) + '\n',
       { mode: 0o600 },
     )
@@ -1168,6 +1195,7 @@ async function realV011BuildUnretained(
   try {
     await mkdir(staging, { recursive: true, mode: 0o700 })
     await cp(join(parsed.slot, 'tree'), join(staging, 'tree'), { recursive: true })
+    const holdingCostPolicy = await resolveV011HoldingCostPolicy(config.repoRoot)
     const admission = await admitV011Candidate({
       sourceRoot: join(staging, 'tree'),
       toolchainRoot: config.repoRoot,
@@ -1183,6 +1211,7 @@ async function realV011BuildUnretained(
         model: config.model,
       }),
       sbomJson: JSON.stringify({ spdxVersion: 'SPDX-2.3' }),
+      holdingCostPolicy,
     })
     if (admission.buildReceipt.runtimePackageName === undefined) {
       throw new Error('v0.1.1 builder: runtime package identity missing')
@@ -1218,6 +1247,12 @@ async function realV011BuildUnretained(
       analysisDigest: materialization.materialization.analysisDigest,
       targetClusterSlug: analysis.selectedCluster,
       hypothesis: input.proposal.hypothesis,
+      ...(admission.loader.solve.holdingCost === undefined
+        ? {}
+        : {
+            holdingCostBytes: admission.loader.solve.holdingCost.holdingCostBytes,
+            holdingCostTokens: admission.loader.solve.holdingCost.holdingCostTokens,
+          }),
     }
     await writeExclusive(
       join(staging, 'admission-receipt.json'),
@@ -1273,6 +1308,37 @@ async function observedTaskIds(config: V011DemoConfig): Promise<string[]> {
       difficulty: 'easy' | 'medium' | 'hard'
     }>,
   )
+}
+
+export function deriveV011BlindCounterAttribution(input: {
+  observations: ReadonlyArray<{
+    candidateId: string
+    taskId: string
+    attemptIndex: number
+    status: 'pass' | 'fail' | 'invalid'
+    reward: number | null
+  }>
+  candidates?: Readonly<Record<string, { canonicalParent: string | null }>>
+  minFailures?: number
+}): { enabled: true; repeatedFailureTaskIds: string[] } | undefined {
+  const lineageRecords: LineageAttemptRecord[] = input.observations.map((obs) => ({
+    candidateId: obs.candidateId,
+    parentCandidateId: input.candidates?.[obs.candidateId]?.canonicalParent ?? null,
+    taskId: obs.taskId,
+    attemptIndex: obs.attemptIndex,
+    status: obs.status,
+    reward: obs.reward,
+    label: 'DEV_OBSERVED',
+  }))
+  const repeated = detectRepeatedDevFailures(
+    lineageRecords,
+    input.minFailures === undefined ? undefined : { minFailures: input.minFailures },
+  )
+  if (repeated.length === 0) return undefined
+  return {
+    enabled: true,
+    repeatedFailureTaskIds: repeated.map((summary) => summary.taskId),
+  }
 }
 
 export async function createV011RealCapabilities(

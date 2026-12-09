@@ -71,7 +71,9 @@ export {
 export {
   buildBudgetModel,
   DEFAULT_TARGETS,
+  DEFAULT_HOLDING_COST_BUDGET_POLICY,
   type CalibrationSample,
   type BudgetTargets,
+  type HoldingCostBudgetPolicy,
   type FrozenBudget,
 } from './budget-model.js'

@@ -1,10 +1,17 @@
 import {
+  DEFAULT_HOLDING_COST_POLICY,
+  loadHoldingCostPolicyFromBudgetFile,
+  type HoldingCostPolicy,
+} from '@dsh-self-evolving/candidate-sdk'
+import {
   canonicalJson,
+  computeRunHoldingCostAuditFromJournal,
   computeTotals,
   observationPricing,
   readAll,
   readControllerStatus,
   type EvaluationObservation,
+  type RunHoldingCostAuditSummary,
 } from '@dsh-self-evolving/core'
 import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -28,6 +35,14 @@ export interface StableAuditReport {
   reasons: string[]
   stateHash: string
   eventCount: number
+  holdingCostAccounting: RunHoldingCostAuditSummary
+}
+
+async function resolveAuditHoldingCostPolicy(repoRoot: string): Promise<HoldingCostPolicy> {
+  const budgetPath = join(repoRoot, 'evidence', 'calibration', 'budget-model.json')
+  const info = await stat(budgetPath).catch(() => null)
+  if (info?.isFile() !== true) return DEFAULT_HOLDING_COST_POLICY
+  return loadHoldingCostPolicyFromBudgetFile(budgetPath)
 }
 
 interface ProposalCompletionEvent {
@@ -408,6 +423,20 @@ export async function auditStableRun(config: ProjectConfig): Promise<StableAudit
     reasons.push('budget spend count does not match observations')
   }
   if (state.runPhase !== 'TERMINAL') reasons.push(`run is not terminal: ${state.runPhase}`)
+  let holdingCostPolicy = DEFAULT_HOLDING_COST_POLICY
+  try {
+    holdingCostPolicy = await resolveAuditHoldingCostPolicy(config.repoRoot)
+  } catch (error) {
+    reasons.push(
+      `budget holding-cost policy is invalid: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+  const holdingCostAccounting = computeRunHoldingCostAuditFromJournal({
+    events,
+    candidateIds: nodes.map((node) => node.candidateId),
+    budgetEntries: budget.entries,
+    policy: holdingCostPolicy,
+  })
   return {
     accepted: reasons.length === 0,
     status:
@@ -419,5 +448,6 @@ export async function auditStableRun(config: ProjectConfig): Promise<StableAudit
     reasons,
     stateHash: controller.stateHash,
     eventCount: controller.eventCount,
+    holdingCostAccounting,
   }
 }

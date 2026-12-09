@@ -7,5 +7,11 @@
   "predictedP90CostUsd": 41.9632,
   "predictedP90WallSec": 8552.599,
   "feasible": true,
-  "reason": null
+  "reason": null,
+  "holdingCostPolicy": {
+    "maxHoldingCostBytes": 8192,
+    "maxHoldingCostTokens": 2048,
+    "bytesPerTokenEstimate": 4,
+    "prefixCacheAlpha": 0.1
+  }
 }

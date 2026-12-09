@@ -79,5 +79,6 @@ export {
   type CapsuleTreeFormat,
   type CapsuleTreeResult,
 } from './capsule-tree.js'
+export * from './holding-cost.js'
 export * from './v011/index.js'
 export { canonicalV011, digestV011 } from './v011/contract.js'
