@@ -34,6 +34,8 @@ export interface BuiltCandidate {
   analysisDigest?: string
   targetClusterSlug?: string
   hypothesis?: string
+  holdingCostBytes?: number
+  holdingCostTokens?: number
 }
 
 export interface StableProposal {
@@ -332,6 +334,12 @@ function doctorFailures(report: DoctorReport): DoctorCheck[] {
 }
 
 function classifyBuildRejection(message: string): string {
+  if (message.includes('LOADER_PREFIX_INSTABILITY_REJECT')) {
+    return 'LOADER_PREFIX_INSTABILITY_REJECT'
+  }
+  if (message.includes('LOADER_HOLDING_COST_REJECT')) {
+    return 'LOADER_HOLDING_COST_REJECT'
+  }
   if (message.includes('patch does not apply')) return 'PATCH_DOES_NOT_APPLY'
   if (message.includes('source diff')) return 'PATCH_CONTAINMENT_REJECT'
   if (message.includes('tsc failed')) return 'COMPILE_REJECT'
@@ -375,6 +383,12 @@ export async function runStableDemo(
         sourceDigest: caps.baseline.sourceDigest,
         capsuleDigest: caps.baseline.capsuleDigest,
         buildManifestDigest: caps.baseline.buildManifestDigest,
+        ...(caps.baseline.holdingCostBytes === undefined
+          ? {}
+          : { holdingCostBytes: caps.baseline.holdingCostBytes }),
+        ...(caps.baseline.holdingCostTokens === undefined
+          ? {}
+          : { holdingCostTokens: caps.baseline.holdingCostTokens }),
       })
       await recordOnce(service, 'run:searching', 'run.searching', { profile: config.profile })
 
@@ -611,6 +625,12 @@ export async function runStableDemo(
             sourceDigest: child.sourceDigest,
             capsuleDigest: child.capsuleDigest,
             buildManifestDigest: child.buildManifestDigest,
+            ...(child.holdingCostBytes === undefined
+              ? {}
+              : { holdingCostBytes: child.holdingCostBytes }),
+            ...(child.holdingCostTokens === undefined
+              ? {}
+              : { holdingCostTokens: child.holdingCostTokens }),
           })
           const taskId = taskIds[(generation - 1) % taskIds.length]!
           const spec: StableEvaluationSpec = {

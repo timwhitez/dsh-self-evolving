@@ -8,7 +8,11 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentDefaultModel from '@deepseek-ai/dsh-agent-default-model'
 import * as AgentSpine from '@deepseek-ai/dsh-agent-spine-demo'
 import { ProposalGatewayAdapter } from './gateway-adapter.js'
-import { runV011ProposalTurn, verifyFinishedTreeBinding } from './v011-runner.js'
+import {
+  runV011ProposalTurn,
+  runV011TwoStepBlindProposalTurn,
+  verifyFinishedTreeBinding,
+} from './v011-runner.js'
 import type { ProposalGatewayRoute } from './gateway.js'
 import type { V011ParentEvidenceBinding } from '@dsh-self-evolving/core'
 
@@ -29,6 +33,11 @@ interface WorkerRequest {
     preservedModes: Array<'solve' | 'propose'>
   }
   requiredParentEvidence?: V011ParentEvidenceBinding
+  /** Optional two-step blind counter-attribution request for repeatedly failing dev tasks. */
+  blindCounterAttribution?: {
+    enabled: boolean
+    repeatedFailureTaskIds: string[]
+  }
   /** Per-request LLM wire budget; the trusted host aborts stale fetches (issue #190). */
   llmDeadlineMs?: number
 }
@@ -70,7 +79,15 @@ if (
   !/^sha256:[0-9a-f]{64}$/.test(request.capabilityCatalogDigest) ||
   !Array.isArray(request.ancestorClusters) ||
   !modeContractValid ||
-  !parentEvidenceValid
+  !parentEvidenceValid ||
+  (request.blindCounterAttribution !== undefined &&
+    (typeof request.blindCounterAttribution.enabled !== 'boolean' ||
+      !Array.isArray(request.blindCounterAttribution.repeatedFailureTaskIds) ||
+      (request.blindCounterAttribution.enabled &&
+        request.blindCounterAttribution.repeatedFailureTaskIds.length === 0) ||
+      request.blindCounterAttribution.repeatedFailureTaskIds.some(
+        (id) => typeof id !== 'string' || id.trim().length === 0,
+      )))
 ) {
   throw new Error('v0.1.1 proposal worker: invalid durable request')
 }
@@ -167,7 +184,7 @@ try {
   if (!entries.some((entry) => entry.options.id === 'dsh-self-evolving-selected-parent')) {
     throw new Error('v0.1.1 proposal worker: exact parent did not activate through Loader')
   }
-  const result = await runV011ProposalTurn(ctx, request.route, {
+  const turnBase = {
     proposalId: request.proposalId,
     parentDigest: request.parentDigest,
     exportManifestDigest: request.exportManifestDigest,
@@ -186,7 +203,14 @@ try {
       childTree: `${slot}/tree`,
       slot,
     },
-  })
+  }
+  const result =
+    request.blindCounterAttribution?.enabled === true
+      ? await runV011TwoStepBlindProposalTurn(ctx, request.route, {
+          ...turnBase,
+          repeatedFailureTaskIds: request.blindCounterAttribution.repeatedFailureTaskIds,
+        })
+      : await runV011ProposalTurn(ctx, request.route, turnBase)
   if (!result.toolState.finished) {
     throw new Error(
       `v0.1.1 proposal worker: model exited without finish_proposal (calls=${result.toolState.callCount}, trace=${JSON.stringify(result.transcript.toolTrace.slice(-4))})`,

@@ -7,6 +7,7 @@ import {
   PROPOSAL_WRITABLE_MOUNTS_V1,
   readAll,
   readControllerStatus,
+  type RunHoldingCostAuditSummary,
   type V011Analysis,
   type V011ParentEvidenceBinding,
 } from '@dsh-self-evolving/core'
@@ -35,6 +36,7 @@ export interface V011AuditReport {
   reasons: string[]
   stateHash: string
   eventCount: number
+  holdingCostAccounting: RunHoldingCostAuditSummary
   claimBoundary: {
     sealedAccessCount: 0 | number
     benchmarkImprovementClaimed: false
@@ -764,6 +766,7 @@ export async function auditV011Run(config: V011DemoConfig): Promise<V011AuditRep
     reasons,
     stateHash: predecessor.stateHash,
     eventCount: predecessor.eventCount,
+    holdingCostAccounting: predecessor.holdingCostAccounting,
     claimBoundary: { sealedAccessCount, benchmarkImprovementClaimed: false },
   }
 }
